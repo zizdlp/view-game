@@ -135,21 +135,19 @@ button {
   pointer-events: auto;
 }
 
-/* Shared Glass Panel Surface */
+/* Shared Obsidian Panel Surface (zero backdrop-filter WebGL readback) */
 .hud-glass {
-  background: var(--glass-bg);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: linear-gradient(180deg, rgba(14, 21, 31, 0.93) 0%, rgba(9, 14, 22, 0.90) 100%);
   border: 1px solid var(--border-brass);
   box-shadow: var(--shadow-panel);
+  contain: layout style;
 }
 
 .hud-glass-strong {
-  background: var(--glass-bg-strong);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: linear-gradient(180deg, rgba(16, 23, 34, 0.96) 0%, rgba(9, 14, 21, 0.94) 100%);
   border: 1px solid var(--border-brass);
   box-shadow: var(--shadow-float);
+  contain: layout style;
 }
 
 .hud-divider-v {
@@ -473,6 +471,10 @@ button {
   border: 1px solid rgba(212, 175, 106, 0.18);
 }
 
+.segmented-control.two-col {
+  grid-template-columns: repeat(2, 1fr);
+}
+
 .segmented-btn {
   height: 26px;
   border-radius: 5px;
@@ -546,13 +548,12 @@ button {
   height: 30px;
   padding: 0 13px;
   border-radius: 999px;
-  background: rgba(9, 14, 21, 0.78);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(212, 175, 106, 0.26);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  background: linear-gradient(180deg, rgba(14, 20, 30, 0.92) 0%, rgba(8, 12, 19, 0.90) 100%);
+  border: 1px solid rgba(212, 175, 106, 0.28);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 241, 206, 0.07);
   font-size: 11.5px;
   white-space: nowrap;
+  contain: layout style;
 }
 
 .telemetry-cursor-group {
@@ -1714,6 +1715,7 @@ button {
   z-index: 10;
   pointer-events: none;
   overflow: hidden;
+  contain: layout style;
 }
 
 .map-label-anchor {
@@ -1721,8 +1723,10 @@ button {
   top: 0;
   left: 0;
   will-change: transform, opacity;
+  contain: layout style;
   transform: translate3d(-9999px, -9999px, 0);
-  display: none;
+  visibility: hidden;
+  opacity: 0;
   pointer-events: none;
 }
 
@@ -1733,6 +1737,7 @@ button {
   align-items: center;
   gap: 4px;
   white-space: nowrap;
+  contain: layout style;
   transform: translate(-50%, -50%);
   transition: filter 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
 }
@@ -1925,8 +1930,7 @@ button {
   z-index: 65;
   display: grid;
   place-items: center;
-  background: rgba(5, 9, 15, 0.86);
-  backdrop-filter: blur(8px);
+  background: rgba(5, 9, 15, 0.90);
 }
 
 .error-card {

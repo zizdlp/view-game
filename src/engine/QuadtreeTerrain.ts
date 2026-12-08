@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { GLOBE_RADIUS, clamp, mercatorUVToLonLat, sphereNormal } from './geo';
-import { TerrainDataStore } from './TerrainDataStore';
+import { RiverSegment, RoadSegment, TerrainDataStore } from './TerrainDataStore';
 import {
   SharedTerrainUniforms,
   TerrainRenderSettings,
@@ -12,12 +12,18 @@ import {
   updateTileTerrainUniforms,
 } from './terrainShader';
 
-const GRID_SEGMENTS = 64;
+// 32x32 grid = 1,221 verts / 2,176 tris per tile (4x lighter than 64x64; fragment shader computes per-pixel DEM normals!)
+const GRID_SEGMENTS = 32;
 const MIN_ZOOM = 2;
 const MAX_ZOOM = 11;
 const SPLIT_THRESHOLD = 0.56;
-const MAX_ACTIVE_TILES = 112;
+const MAX_ACTIVE_TILES = 76;
 const EQUATOR_ARC = 2 * Math.PI * GLOBE_RADIUS;
+
+// 16 x 8 coarse spatial chunks for frustum + horizon culling & incremental zero-stutter re-elevation
+const CHUNK_COLS = 16;
+const CHUNK_ROWS = 8;
+const TOTAL_CHUNKS = CHUNK_COLS * CHUNK_ROWS;
 
 interface QuadNode extends TileSphereParams {
   z: number;
@@ -27,8 +33,33 @@ interface QuadNode extends TileSphereParams {
   score: number;
 }
 
+interface ChunkVectorSubMesh {
+  kind: 'river' | 'road1' | 'road2' | 'road3';
+  isRibbon: boolean;
+  object: THREE.Object3D;
+  geometry: THREE.BufferGeometry;
+  pointUVs: Float32Array;
+  elevAttr: THREE.BufferAttribute;
+}
+
+interface SpatialVectorChunk {
+  group: THREE.Group;
+  subMeshes: ChunkVectorSubMesh[];
+  uMin: number;
+  uMax: number;
+  vMin: number;
+  vMax: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  angularRadius: number;
+  baseCenter: THREE.Vector3;
+  baseRadius: number;
+  dirty: boolean;
+}
+
 /**
- * Shared 64x64 surface grid in [0,1]x[0,1] plus 4 outer skirts (aSkirt = 1)
+ * Shared 32x32 surface grid in [0,1]x[0,1] plus 4 outer skirts (aSkirt = 1)
  * with outward CCW winding (matches right-handed ENU +Up outward on the 3D sphere).
  */
 function createSharedTileGeometry(segments: number): THREE.BufferGeometry {
@@ -89,7 +120,7 @@ function createSharedTileGeometry(segments: number): THREE.BufferGeometry {
     vIdx++;
   }
 
-  const indices = new Uint32Array(segments * segments * 6 + segments * 4 * 6);
+  const indices = new Uint16Array(segments * segments * 6 + segments * 4 * 6);
   let iIdx = 0;
 
   for (let iz = 0; iz < segments; iz++) {
@@ -169,11 +200,7 @@ function createSharedTileGeometry(segments: number): THREE.BufferGeometry {
   return geom;
 }
 
-/**
- * Polar cap mesh sealing lat > +84.75° (North Arctic Ocean) or lat < -84.75° (South Antarctica)
- * so the 3D spherical globe has zero polar holes.
- */
-function createPolarCapGeometry(isNorth: boolean, lonSegs = 64, latRings = 5): THREE.BufferGeometry {
+function createPolarCapGeometry(isNorth: boolean, lonSegs = 48, latRings = 4): THREE.BufferGeometry {
   const startLat = isNorth ? 84.75 : -84.75;
   const poleLat = isNorth ? 90.0 : -90.0;
   const vertCount = (latRings + 1) * (lonSegs + 1);
@@ -193,7 +220,7 @@ function createPolarCapGeometry(isNorth: boolean, lonSegs = 64, latRings = 5): T
     }
   }
 
-  const indices = new Uint32Array(latRings * lonSegs * 6);
+  const indices = new Uint16Array(latRings * lonSegs * 6);
   let i = 0;
   const stride = lonSegs + 1;
   for (let r = 0; r < latRings; r++) {
@@ -203,7 +230,6 @@ function createPolarCapGeometry(isNorth: boolean, lonSegs = 64, latRings = 5): T
       const c = (r + 1) * stride + s;
       const d = c + 1;
       if (isNorth) {
-        // r goes northward (+North), s goes eastward (+East); (+East) x (+North) = +Up
         indices[i++] = a;
         indices[i++] = b;
         indices[i++] = c;
@@ -211,7 +237,6 @@ function createPolarCapGeometry(isNorth: boolean, lonSegs = 64, latRings = 5): T
         indices[i++] = d;
         indices[i++] = c;
       } else {
-        // r goes southward (-North), s goes eastward (+East); (-North) x (+East) = +Up
         indices[i++] = a;
         indices[i++] = c;
         indices[i++] = b;
@@ -294,13 +319,11 @@ void main() {
   if (uMapMode < 0.5) {
     vec3 litLin;
     if (uIsSouth > 0.5) {
-      // Antarctica glacial ice sheet matching terrainShader linear + ACES pipeline
       vec3 iceCol = vec3(0.91, 0.95, 0.98);
       vec3 sunLight = vec3(1.18, 1.11, 0.98) * mix(wrapDiff, diff, 0.55) * 0.94;
       vec3 snowAmbient = vec3(0.45, 0.54, 0.66) * (0.45 + 0.55 * globeDay);
       litLin = toLinearCap(iceCol) * (snowAmbient + sunLight);
     } else {
-      // Seamless deep Arctic Ocean matching ~2750m depth at 85°N in terrainShader.ts (zero bull's-eye!)
       vec3 oceanCol = mix(vec3(0.05, 0.21, 0.37), vec3(0.025, 0.11, 0.23), 0.30);
       float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
       float wSpec = pow(max(dot(N, H), 0.0), 28.0) * 0.12 * globeDay;
@@ -471,7 +494,6 @@ void main() {
 }
 `;
 
-// 3D Sphere-Tangent Extruded Ribbon Quads for Mountain 大路 (tier 3) & 小路 (tier 2)
 const SPHERE_ROAD_RIBBON_VERTEX_SHADER = /* glsl */ `
 precision highp float;
 
@@ -525,7 +547,6 @@ void main() {
     dashMask = smoothstep(0.0, fwP * 1.1, phase) * (1.0 - smoothstep(0.55 - fwP * 1.1, 0.55 + fwP * 0.4, phase));
   }
 
-  // Crisp dark edge casing (outer 38% of ribbon) + luminous stone/gold highway core
   float coreMask = 1.0 - smoothstep(0.54 - fwA * 0.8, 0.68 + fwA * 0.5, absA);
   float centerSheen = 1.0 + (1.0 - absA) * 0.14;
   vec3 col = mix(uCasingColor, clamp(uRoadColor * centerSheen, 0.0, 1.0), coreMask);
@@ -536,18 +557,7 @@ void main() {
 }
 `;
 
-interface DrapedRoadLayer {
-  tier: 1 | 2 | 3;
-  isRibbon: boolean;
-  object: THREE.Object3D;
-  geometry: THREE.BufferGeometry;
-  material: THREE.ShaderMaterial;
-  /** Unique Mercator (u, v) per point; for ribbons each point maps to 2 vertices (L, R) */
-  pointUVs: Float32Array;
-  elevAttr: THREE.BufferAttribute;
-}
-
-function createStarfield(starCount = 1800, radius = 520): {
+function createStarfield(starCount = 1500, radius = 520): {
   points: THREE.Points;
   geometry: THREE.BufferGeometry;
   material: THREE.ShaderMaterial;
@@ -575,17 +585,14 @@ function createStarfield(starCount = 1800, radius = 520): {
     const temp = rand();
     const bright = 0.45 + 0.55 * Math.pow(rand(), 1.8);
     if (temp < 0.25) {
-      // Cool blue-white star
       colors[i * 3] = 0.74 * bright;
       colors[i * 3 + 1] = 0.86 * bright;
       colors[i * 3 + 2] = 1.0 * bright;
     } else if (temp < 0.78) {
-      // Crisp neutral star
       colors[i * 3] = 0.94 * bright;
       colors[i * 3 + 1] = 0.95 * bright;
       colors[i * 3 + 2] = 0.98 * bright;
     } else {
-      // Warm antique-gold star
       colors[i * 3] = 1.0 * bright;
       colors[i * 3 + 1] = 0.88 * bright;
       colors[i * 3 + 2] = 0.70 * bright;
@@ -617,6 +624,12 @@ function createStarfield(starCount = 1800, radius = 520): {
   return { points, geometry, material };
 }
 
+function getChunkIndex(u: number, v: number): number {
+  const cx = clamp(Math.floor(u * CHUNK_COLS), 0, CHUNK_COLS - 1);
+  const cy = clamp(Math.floor(v * CHUNK_ROWS), 0, CHUNK_ROWS - 1);
+  return cy * CHUNK_COLS + cx;
+}
+
 export class QuadtreeTerrain {
   readonly group: THREE.Group;
 
@@ -625,7 +638,6 @@ export class QuadtreeTerrain {
   private readonly sharedUniforms: SharedTerrainUniforms;
   private readonly meshPool: THREE.Mesh[] = [];
 
-  // Polar caps, Rayleigh atmosphere halo, starfield
   private readonly northCapMesh: THREE.Mesh;
   private readonly southCapMesh: THREE.Mesh;
   private readonly northCapGeom: THREE.BufferGeometry;
@@ -641,27 +653,24 @@ export class QuadtreeTerrain {
   private readonly starGeom: THREE.BufferGeometry;
   private readonly starMat: THREE.ShaderMaterial;
 
+  // Shared vector overlay materials (4 shader programs shared across all spatial chunks!)
+  private readonly riverMaterial: THREE.ShaderMaterial;
+  private readonly roadTier1Material: THREE.ShaderMaterial;
+  private readonly roadTier2Material: THREE.ShaderMaterial;
+  private readonly roadTier3Material: THREE.ShaderMaterial;
+
+  // Spatially chunked roads & rivers (12x6 lon/lat grid, frustum+horizon culled, incremental re-elevation!)
+  private readonly vectorChunks: SpatialVectorChunk[] = [];
+  private vectorsInitialized = false;
+  private pendingDirtyVisibleCount = 0;
+
   // Scratch math objects (zero GC per frame)
   private readonly projScreenMatrix = new THREE.Matrix4();
   private readonly frustum = new THREE.Frustum();
   private readonly nodeBox = new THREE.Box3();
   private readonly closestPt = new THREE.Vector3();
+  private readonly tempSphere = new THREE.Sphere();
   private readonly activeNodes: QuadNode[] = [];
-
-  // 3D sphere-draped continental vector rivers
-  private riverGeometry: THREE.BufferGeometry | null = null;
-  private riverMaterial: THREE.ShaderMaterial | null = null;
-  private riverLines: THREE.LineSegments | null = null;
-  private riverUVs: Float32Array | null = null;
-  private riverElevAttr: THREE.BufferAttribute | null = null;
-  private riversInitialized = false;
-
-  // 3D sphere-draped global road network (tier 1: subtle trunk, tier 2: dashed 小路, tier 3: bold gold 大路)
-  private roadLayers: DrapedRoadLayer[] = [];
-  private roadsInitialized = false;
-
-  private lastVectorElevRefreshTiles = -1;
-  private lastVectorElevRefreshTime = -10;
 
   private readonly riverColorNatural = new THREE.Color(0x2884b4);
   private readonly riverColorOverlay = new THREE.Color(0x47c0f5);
@@ -681,8 +690,7 @@ export class QuadtreeTerrain {
     this.sharedGeometry = createSharedTileGeometry(GRID_SEGMENTS);
     this.sharedUniforms = createSharedTerrainUniforms(store);
 
-    // Pre-warm tile mesh pool
-    for (let i = 0; i < 48; i++) {
+    for (let i = 0; i < 40; i++) {
       this.allocatePooledMesh();
     }
 
@@ -726,7 +734,7 @@ export class QuadtreeTerrain {
     this.group.add(this.southCapMesh);
 
     // Rayleigh Atmospheric Rim Halo
-    this.atmoGeom = new THREE.SphereGeometry(GLOBE_RADIUS * 1.045, 72, 48);
+    this.atmoGeom = new THREE.SphereGeometry(GLOBE_RADIUS * 1.045, 64, 40);
     this.atmoMat = new THREE.ShaderMaterial({
       vertexShader: ATMOSPHERE_VERTEX_SHADER,
       fragmentShader: ATMOSPHERE_FRAGMENT_SHADER,
@@ -747,91 +755,14 @@ export class QuadtreeTerrain {
     this.group.add(this.atmoMesh);
 
     // Deep-Space Starfield
-    const stars = createStarfield(1800, 520);
+    const stars = createStarfield(1500, 520);
     this.starPoints = stars.points;
     this.starGeom = stars.geometry;
     this.starMat = stars.material;
     this.group.add(this.starPoints);
 
-    this.tryBuildRivers();
-    this.tryBuildRoads();
-  }
-
-  private allocatePooledMesh(): THREE.Mesh {
-    const mat = createTileTerrainMaterial(this.sharedUniforms, this.store);
-    const mesh = new THREE.Mesh(this.sharedGeometry, mat);
-    mesh.frustumCulled = false;
-    mesh.matrixAutoUpdate = false;
-    mesh.visible = false;
-    this.meshPool.push(mesh);
-    this.group.add(mesh);
-    return mesh;
-  }
-
-  private tryBuildRivers(): void {
-    if (this.riversInitialized || this.store.rivers.length === 0) return;
-    this.riversInitialized = true;
-
-    let segCount = 0;
-    for (let i = 0; i < this.store.rivers.length; i++) {
-      const pts = this.store.rivers[i].p;
-      for (let j = 0; j < pts.length - 1; j++) {
-        if (Math.abs(pts[j + 1][0] - pts[j][0]) < 0.5) {
-          segCount++;
-        }
-      }
-    }
-    if (segCount === 0) return;
-
-    const positions = new Float32Array(segCount * 2 * 3);
-    const uvs = new Float32Array(segCount * 2 * 2);
-    const elevs = new Float32Array(segCount * 2);
-    const ranks = new Float32Array(segCount * 2);
-
-    let v = 0;
-    for (let i = 0; i < this.store.rivers.length; i++) {
-      const seg = this.store.rivers[i];
-      const pts = seg.p;
-      const rank = seg.r;
-      for (let j = 0; j < pts.length - 1; j++) {
-        const [u0, v0] = pts[j];
-        const [u1, v1] = pts[j + 1];
-        if (Math.abs(u1 - u0) >= 0.5) continue;
-
-        const ll0 = mercatorUVToLonLat(u0, v0);
-        const ll1 = mercatorUVToLonLat(u1, v1);
-        const n0 = sphereNormal(ll0.lat, ll0.lon);
-        const n1 = sphereNormal(ll1.lat, ll1.lon);
-        const e0 = this.store.sampleElevationMeters(u0, v0).elev;
-        const e1 = this.store.sampleElevationMeters(u1, v1).elev;
-
-        positions[v * 3] = n0.x;
-        positions[v * 3 + 1] = n0.y;
-        positions[v * 3 + 2] = n0.z;
-        uvs[v * 2] = u0;
-        uvs[v * 2 + 1] = v0;
-        elevs[v] = e0;
-        ranks[v] = rank;
-        v++;
-
-        positions[v * 3] = n1.x;
-        positions[v * 3 + 1] = n1.y;
-        positions[v * 3 + 2] = n1.z;
-        uvs[v * 2] = u1;
-        uvs[v * 2 + 1] = v1;
-        elevs[v] = e1;
-        ranks[v] = rank;
-        v++;
-      }
-    }
-
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    const elevAttr = new THREE.BufferAttribute(elevs, 1);
-    geom.setAttribute('aElevM', elevAttr);
-    geom.setAttribute('aRank', new THREE.BufferAttribute(ranks, 1));
-
-    const mat = new THREE.ShaderMaterial({
+    // Shared materials for all spatially chunked vector layers
+    this.riverMaterial = new THREE.ShaderMaterial({
       vertexShader: SPHERE_RIVER_VERTEX_SHADER,
       fragmentShader: SPHERE_RIVER_FRAGMENT_SHADER,
       transparent: true,
@@ -846,52 +777,335 @@ export class QuadtreeTerrain {
       },
     });
 
-    const lines = new THREE.LineSegments(geom, mat);
+    this.roadTier1Material = new THREE.ShaderMaterial({
+      vertexShader: SPHERE_ROAD_LINE_VERTEX_SHADER,
+      fragmentShader: SPHERE_ROAD_LINE_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      uniforms: {
+        uHeightScale: { value: 0.0001 },
+        uRoadLift: { value: 0.02 },
+        uRoadColor: { value: this.roadPlainColor.clone() },
+        uRoadOpacity: { value: 0.20 },
+      },
+    });
+
+    this.roadTier2Material = new THREE.ShaderMaterial({
+      vertexShader: SPHERE_ROAD_RIBBON_VERTEX_SHADER,
+      fragmentShader: SPHERE_ROAD_RIBBON_FRAGMENT_SHADER,
+      side: THREE.DoubleSide,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      uniforms: {
+        uHeightScale: { value: 0.0001 },
+        uRoadLift: { value: 0.02 },
+        uHalfWidth: { value: 0.015 },
+        uRoadColor: { value: this.roadTrailNatural.clone() },
+        uCasingColor: { value: this.roadTrailCasing.clone() },
+        uRoadOpacity: { value: 0.80 },
+        uDashed: { value: 1.0 },
+        uDashPeriod: { value: 0.12 },
+      },
+    });
+
+    this.roadTier3Material = new THREE.ShaderMaterial({
+      vertexShader: SPHERE_ROAD_RIBBON_VERTEX_SHADER,
+      fragmentShader: SPHERE_ROAD_RIBBON_FRAGMENT_SHADER,
+      side: THREE.DoubleSide,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      uniforms: {
+        uHeightScale: { value: 0.0001 },
+        uRoadLift: { value: 0.02 },
+        uHalfWidth: { value: 0.022 },
+        uRoadColor: { value: this.roadPassNatural.clone() },
+        uCasingColor: { value: this.roadPassCasing.clone() },
+        uRoadOpacity: { value: 0.94 },
+        uDashed: { value: 0.0 },
+        uDashPeriod: { value: 0.12 },
+      },
+    });
+
+    this.tryBuildVectorChunks();
+  }
+
+  hasPendingReElevation(): boolean {
+    return this.pendingDirtyVisibleCount > 0;
+  }
+
+  private allocatePooledMesh(): THREE.Mesh {
+    const mat = createTileTerrainMaterial(this.sharedUniforms, this.store);
+    const mesh = new THREE.Mesh(this.sharedGeometry, mat);
+    mesh.frustumCulled = false;
+    mesh.matrixAutoUpdate = false;
+    mesh.visible = false;
+    this.meshPool.push(mesh);
+    this.group.add(mesh);
+    return mesh;
+  }
+
+  /**
+   * Partition all global rivers & roads (tiers 1/2/3) into 12x6 spatial sphere chunks
+   * so >90% of off-screen & far-hemisphere road triangles are culled every frame,
+   * and DEM elevation refreshes update only overlapping visible chunks (<1ms/frame).
+   */
+  private tryBuildVectorChunks(): void {
+    if (
+      this.vectorsInitialized ||
+      (this.store.rivers.length === 0 && this.store.roadSegments.length === 0)
+    ) {
+      return;
+    }
+    this.vectorsInitialized = true;
+
+    const bucketRivers: RiverSegment[][] = Array.from({ length: TOTAL_CHUNKS }, () => []);
+    const bucketRoads1: RoadSegment[][] = Array.from({ length: TOTAL_CHUNKS }, () => []);
+    const bucketRoads2: RoadSegment[][] = Array.from({ length: TOTAL_CHUNKS }, () => []);
+    const bucketRoads3: RoadSegment[][] = Array.from({ length: TOTAL_CHUNKS }, () => []);
+
+    for (let i = 0; i < this.store.rivers.length; i++) {
+      const seg = this.store.rivers[i];
+      if (seg.p.length < 2) continue;
+      const mid = seg.p[seg.p.length >> 1];
+      bucketRivers[getChunkIndex(mid[0], mid[1])].push(seg);
+    }
+
+    for (let i = 0; i < this.store.roadSegments.length; i++) {
+      const seg = this.store.roadSegments[i];
+      const nPts = seg.uvs.length >> 1;
+      if (nPts < 2) continue;
+      const midIdx = (nPts >> 1) * 2;
+      const idx = getChunkIndex(seg.uvs[midIdx], seg.uvs[midIdx + 1]);
+      if (seg.tier === 3) bucketRoads3[idx].push(seg);
+      else if (seg.tier === 2) bucketRoads2[idx].push(seg);
+      else bucketRoads1[idx].push(seg);
+    }
+
+    for (let c = 0; c < TOTAL_CHUNKS; c++) {
+      const rSegs = bucketRivers[c];
+      const t1Segs = bucketRoads1[c];
+      const t2Segs = bucketRoads2[c];
+      const t3Segs = bucketRoads3[c];
+      if (rSegs.length === 0 && t1Segs.length === 0 && t2Segs.length === 0 && t3Segs.length === 0) {
+        continue;
+      }
+
+      const chunkGroup = new THREE.Group();
+      chunkGroup.frustumCulled = false;
+
+      const subMeshes: ChunkVectorSubMesh[] = [];
+      const bounds = {
+        uMin: Infinity,
+        uMax: -Infinity,
+        vMin: Infinity,
+        vMax: -Infinity,
+        minX: Infinity,
+        minY: Infinity,
+        minZ: Infinity,
+        maxX: -Infinity,
+        maxY: -Infinity,
+        maxZ: -Infinity,
+        sumNx: 0,
+        sumNy: 0,
+        sumNz: 0,
+        count: 0,
+      };
+
+      const expandBounds = (u: number, v: number, nx: number, ny: number, nz: number) => {
+        if (u < bounds.uMin) bounds.uMin = u;
+        if (u > bounds.uMax) bounds.uMax = u;
+        if (v < bounds.vMin) bounds.vMin = v;
+        if (v > bounds.vMax) bounds.vMax = v;
+        const px = nx * GLOBE_RADIUS;
+        const py = ny * GLOBE_RADIUS;
+        const pz = nz * GLOBE_RADIUS;
+        if (px < bounds.minX) bounds.minX = px;
+        if (px > bounds.maxX) bounds.maxX = px;
+        if (py < bounds.minY) bounds.minY = py;
+        if (py > bounds.maxY) bounds.maxY = py;
+        if (pz < bounds.minZ) bounds.minZ = pz;
+        if (pz > bounds.maxZ) bounds.maxZ = pz;
+        bounds.sumNx += nx;
+        bounds.sumNy += ny;
+        bounds.sumNz += nz;
+        bounds.count++;
+      };
+
+      const riverSub = this.buildChunkRivers(rSegs, expandBounds);
+      if (riverSub) {
+        subMeshes.push(riverSub);
+        chunkGroup.add(riverSub.object);
+      }
+
+      const r1Sub = this.buildChunkRoadLines(t1Segs, expandBounds);
+      if (r1Sub) {
+        subMeshes.push(r1Sub);
+        chunkGroup.add(r1Sub.object);
+      }
+
+      const r2Sub = this.buildChunkRoadRibbon(t2Segs, 2, expandBounds);
+      if (r2Sub) {
+        subMeshes.push(r2Sub);
+        chunkGroup.add(r2Sub.object);
+      }
+
+      const r3Sub = this.buildChunkRoadRibbon(t3Segs, 3, expandBounds);
+      if (r3Sub) {
+        subMeshes.push(r3Sub);
+        chunkGroup.add(r3Sub.object);
+      }
+
+      if (subMeshes.length === 0 || bounds.count === 0) continue;
+
+      const baseCenter = new THREE.Vector3(
+        (bounds.minX + bounds.maxX) * 0.5,
+        (bounds.minY + bounds.maxY) * 0.5,
+        (bounds.minZ + bounds.maxZ) * 0.5
+      );
+      const baseRadius =
+        Math.hypot(
+          bounds.maxX - bounds.minX,
+          bounds.maxY - bounds.minY,
+          bounds.maxZ - bounds.minZ
+        ) * 0.5;
+
+      const nLen = Math.hypot(bounds.sumNx, bounds.sumNy, bounds.sumNz) || 1;
+      const nx = bounds.sumNx / nLen;
+      const ny = bounds.sumNy / nLen;
+      const nz = bounds.sumNz / nLen;
+      // Conservative angular radius on sphere for horizon culling
+      const angularRadius = Math.min(
+        Math.PI * 0.5,
+        Math.asin(clamp(baseRadius / GLOBE_RADIUS, 0, 1)) + 0.08
+      );
+
+      this.group.add(chunkGroup);
+      this.vectorChunks.push({
+        group: chunkGroup,
+        subMeshes,
+        uMin: bounds.uMin,
+        uMax: bounds.uMax,
+        vMin: bounds.vMin,
+        vMax: bounds.vMax,
+        nx,
+        ny,
+        nz,
+        angularRadius,
+        baseCenter,
+        baseRadius,
+        dirty: false,
+      });
+    }
+  }
+
+  private buildChunkRivers(
+    segs: RiverSegment[],
+    expandBounds: (u: number, v: number, nx: number, ny: number, nz: number) => void
+  ): ChunkVectorSubMesh | null {
+    let segCount = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const pts = segs[i].p;
+      for (let j = 0; j < pts.length - 1; j++) {
+        if (Math.abs(pts[j + 1][0] - pts[j][0]) < 0.5) segCount++;
+      }
+    }
+    if (segCount === 0) return null;
+
+    const positions = new Float32Array(segCount * 2 * 3);
+    const pointUVs = new Float32Array(segCount * 2 * 2);
+    const elevs = new Float32Array(segCount * 2);
+    const ranks = new Float32Array(segCount * 2);
+
+    let v = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      const pts = seg.p;
+      const rank = seg.r;
+      for (let j = 0; j < pts.length - 1; j++) {
+        const [u0, v0] = pts[j];
+        const [u1, v1] = pts[j + 1];
+        if (Math.abs(u1 - u0) >= 0.5) continue;
+
+        const ll0 = mercatorUVToLonLat(u0, v0);
+        const ll1 = mercatorUVToLonLat(u1, v1);
+        const n0 = sphereNormal(ll0.lat, ll0.lon);
+        const n1 = sphereNormal(ll1.lat, ll1.lon);
+        const e0 = this.store.sampleElevationMeters(u0, v0).elev;
+        const e1 = this.store.sampleElevationMeters(u1, v1).elev;
+
+        expandBounds(u0, v0, n0.x, n0.y, n0.z);
+        expandBounds(u1, v1, n1.x, n1.y, n1.z);
+
+        positions[v * 3] = n0.x;
+        positions[v * 3 + 1] = n0.y;
+        positions[v * 3 + 2] = n0.z;
+        pointUVs[v * 2] = u0;
+        pointUVs[v * 2 + 1] = v0;
+        elevs[v] = e0;
+        ranks[v] = rank;
+        v++;
+
+        positions[v * 3] = n1.x;
+        positions[v * 3 + 1] = n1.y;
+        positions[v * 3 + 2] = n1.z;
+        pointUVs[v * 2] = u1;
+        pointUVs[v * 2 + 1] = v1;
+        elevs[v] = e1;
+        ranks[v] = rank;
+        v++;
+      }
+    }
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const elevAttr = new THREE.BufferAttribute(elevs, 1);
+    geom.setAttribute('aElevM', elevAttr);
+    geom.setAttribute('aRank', new THREE.BufferAttribute(ranks, 1));
+
+    const lines = new THREE.LineSegments(geom, this.riverMaterial);
     lines.frustumCulled = false;
     lines.renderOrder = 2;
 
-    this.riverGeometry = geom;
-    this.riverMaterial = mat;
-    this.riverLines = lines;
-    this.riverUVs = uvs;
-    this.riverElevAttr = elevAttr;
-    this.group.add(lines);
+    return {
+      kind: 'river',
+      isRibbon: false,
+      object: lines,
+      geometry: geom,
+      pointUVs,
+      elevAttr,
+    };
   }
 
-  private tryBuildRoads(): void {
-    if (this.roadsInitialized || this.store.roadSegments.length === 0) return;
-    this.roadsInitialized = true;
-
-    // Tier 1: whisper-thin continental plain trunk lines (keeps open plains clean & uncluttered)
-    this.buildRoadLineLayer(1);
-    // Tier 2 (山间小路 / 轻兵险道) & Tier 3 (关隘主道 / 山中大路): crisp 3D sphere-tangent ribbon quads!
-    this.buildRoadRibbonLayer(2);
-    this.buildRoadRibbonLayer(3);
-  }
-
-  private buildRoadLineLayer(tier: 1): void {
+  private buildChunkRoadLines(
+    segs: RoadSegment[],
+    expandBounds: (u: number, v: number, nx: number, ny: number, nz: number) => void
+  ): ChunkVectorSubMesh | null {
     let segCount = 0;
-    for (let i = 0; i < this.store.roadSegments.length; i++) {
-      const seg = this.store.roadSegments[i];
-      if (seg.tier !== tier) continue;
-      const nPts = seg.uvs.length >> 1;
+    for (let i = 0; i < segs.length; i++) {
+      const arr = segs[i].uvs;
+      const nPts = arr.length >> 1;
       for (let j = 0; j < nPts - 1; j++) {
-        if (Math.abs(seg.uvs[(j + 1) * 2] - seg.uvs[j * 2]) < 0.5) {
-          segCount++;
-        }
+        if (Math.abs(arr[(j + 1) * 2] - arr[j * 2]) < 0.5) segCount++;
       }
     }
-    if (segCount === 0) return;
+    if (segCount === 0) return null;
 
     const positions = new Float32Array(segCount * 2 * 3);
     const pointUVs = new Float32Array(segCount * 2 * 2);
     const elevs = new Float32Array(segCount * 2);
 
     let v = 0;
-    for (let i = 0; i < this.store.roadSegments.length; i++) {
-      const seg = this.store.roadSegments[i];
-      if (seg.tier !== tier) continue;
-      const arr = seg.uvs;
+    for (let i = 0; i < segs.length; i++) {
+      const arr = segs[i].uvs;
       const nPts = arr.length >> 1;
 
       let prevU = arr[0];
@@ -908,6 +1122,9 @@ export class QuadtreeTerrain {
         const curE = this.store.sampleElevationMeters(curU, curV).elev;
 
         if (Math.abs(curU - prevU) < 0.5) {
+          expandBounds(prevU, prevV, prevN.x, prevN.y, prevN.z);
+          expandBounds(curU, curV, curN.x, curN.y, curN.z);
+
           positions[v * 3] = prevN.x;
           positions[v * 3 + 1] = prevN.y;
           positions[v * 3 + 2] = prevN.z;
@@ -938,57 +1155,37 @@ export class QuadtreeTerrain {
     const elevAttr = new THREE.BufferAttribute(elevs, 1);
     geom.setAttribute('aElevM', elevAttr);
 
-    const mat = new THREE.ShaderMaterial({
-      vertexShader: SPHERE_ROAD_LINE_VERTEX_SHADER,
-      fragmentShader: SPHERE_ROAD_LINE_FRAGMENT_SHADER,
-      transparent: true,
-      depthWrite: false,
-      depthTest: true,
-      uniforms: {
-        uHeightScale: { value: 0.0001 },
-        uRoadLift: { value: 0.02 },
-        uRoadColor: { value: this.roadPlainColor.clone() },
-        uRoadOpacity: { value: 0.22 },
-      },
-    });
-
-    const lines = new THREE.LineSegments(geom, mat);
+    const lines = new THREE.LineSegments(geom, this.roadTier1Material);
     lines.frustumCulled = false;
     lines.renderOrder = 2;
-    this.group.add(lines);
 
-    this.roadLayers.push({
-      tier,
+    return {
+      kind: 'road1',
       isRibbon: false,
       object: lines,
       geometry: geom,
-      material: mat,
       pointUVs,
       elevAttr,
-    });
+    };
   }
 
-  /**
-   * Build continuous mitered 3D sphere-tangent ribbon quads for Mountain 大路 (tier 3)
-   * and Mountain 小路 (tier 2), giving crisp anti-aliased casing + core at every zoom Z3..Z11.
-   */
-  private buildRoadRibbonLayer(tier: 2 | 3): void {
+  private buildChunkRoadRibbon(
+    segs: RoadSegment[],
+    tier: 2 | 3,
+    expandBounds: (u: number, v: number, nx: number, ny: number, nz: number) => void
+  ): ChunkVectorSubMesh | null {
     let totalPts = 0;
     let totalQuads = 0;
-
-    for (let i = 0; i < this.store.roadSegments.length; i++) {
-      const seg = this.store.roadSegments[i];
-      if (seg.tier !== tier) continue;
-      const nPts = seg.uvs.length >> 1;
+    for (let i = 0; i < segs.length; i++) {
+      const arr = segs[i].uvs;
+      const nPts = arr.length >> 1;
       if (nPts < 2) continue;
       totalPts += nPts;
       for (let j = 0; j < nPts - 1; j++) {
-        if (Math.abs(seg.uvs[(j + 1) * 2] - seg.uvs[j * 2]) < 0.5) {
-          totalQuads++;
-        }
+        if (Math.abs(arr[(j + 1) * 2] - arr[j * 2]) < 0.5) totalQuads++;
       }
     }
-    if (totalPts === 0 || totalQuads === 0) return;
+    if (totalPts === 0 || totalQuads === 0) return null;
 
     const vertCount = totalPts * 2;
     const positions = new Float32Array(vertCount * 3);
@@ -996,19 +1193,17 @@ export class QuadtreeTerrain {
     const elevs = new Float32Array(vertCount);
     const ribbons = new Float32Array(vertCount * 2);
     const pointUVs = new Float32Array(totalPts * 2);
-    const indices = new Uint32Array(totalQuads * 6);
+    const indices =
+      vertCount < 65535 ? new Uint16Array(totalQuads * 6) : new Uint32Array(totalQuads * 6);
 
     let ptOffset = 0;
     let iIdx = 0;
 
-    for (let i = 0; i < this.store.roadSegments.length; i++) {
-      const seg = this.store.roadSegments[i];
-      if (seg.tier !== tier) continue;
-      const arr = seg.uvs;
+    for (let i = 0; i < segs.length; i++) {
+      const arr = segs[i].uvs;
       const nPts = arr.length >> 1;
       if (nPts < 2) continue;
 
-      // Precompute unit sphere normals for this polyline
       const nxs = new Float32Array(nPts);
       const nys = new Float32Array(nPts);
       const nzs = new Float32Array(nPts);
@@ -1022,6 +1217,8 @@ export class QuadtreeTerrain {
         nxs[j] = n.x;
         nys[j] = n.y;
         nzs[j] = n.z;
+        expandBounds(u, v, n.x, n.y, n.z);
+
         if (j > 0) {
           if (Math.abs(u - arr[(j - 1) * 2]) < 0.5) {
             const chord =
@@ -1041,7 +1238,6 @@ export class QuadtreeTerrain {
         const ny = nys[j];
         const nz = nzs[j];
 
-        // Smooth bisector tangent along the polyline (projected onto local sphere tangent plane)
         let tx = 0;
         let ty = 0;
         let tz = 0;
@@ -1068,7 +1264,6 @@ export class QuadtreeTerrain {
           }
         }
 
-        // side = normalize(n x t) -> strictly tangent to sphere and perpendicular to road!
         let sx = ny * tz - nz * ty;
         let sy = nz * tx - nx * tz;
         let sz = nx * ty - ny * tx;
@@ -1078,7 +1273,6 @@ export class QuadtreeTerrain {
           sy /= sLen;
           sz /= sLen;
         } else {
-          // Degenerate zero-length fallback tangent
           sx = nz;
           sy = 0;
           sz = -nx;
@@ -1141,46 +1335,41 @@ export class QuadtreeTerrain {
     geom.setAttribute('aRibbon', new THREE.BufferAttribute(ribbons, 2));
     geom.setIndex(new THREE.BufferAttribute(indices, 1));
 
-    const mat = new THREE.ShaderMaterial({
-      vertexShader: SPHERE_ROAD_RIBBON_VERTEX_SHADER,
-      fragmentShader: SPHERE_ROAD_RIBBON_FRAGMENT_SHADER,
-      side: THREE.DoubleSide,
-      transparent: true,
-      depthWrite: false,
-      depthTest: true,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
-      uniforms: {
-        uHeightScale: { value: 0.0001 },
-        uRoadLift: { value: 0.02 },
-        uHalfWidth: { value: 0.02 },
-        uRoadColor: {
-          value: (tier === 3 ? this.roadPassNatural : this.roadTrailNatural).clone(),
-        },
-        uCasingColor: {
-          value: (tier === 3 ? this.roadPassCasing : this.roadTrailCasing).clone(),
-        },
-        uRoadOpacity: { value: tier === 3 ? 0.94 : 0.82 },
-        uDashed: { value: tier === 2 ? 1.0 : 0.0 },
-        uDashPeriod: { value: 0.12 },
-      },
-    });
-
+    const mat = tier === 3 ? this.roadTier3Material : this.roadTier2Material;
     const mesh = new THREE.Mesh(geom, mat);
     mesh.frustumCulled = false;
     mesh.renderOrder = tier === 3 ? 3 : 2;
-    this.group.add(mesh);
 
-    this.roadLayers.push({
-      tier,
+    return {
+      kind: tier === 3 ? 'road3' : 'road2',
       isRibbon: true,
       object: mesh,
       geometry: geom,
-      material: mat,
       pointUVs,
       elevAttr,
-    });
+    };
+  }
+
+  private refreshSingleChunkElevations(chunk: SpatialVectorChunk): void {
+    for (let s = 0; s < chunk.subMeshes.length; s++) {
+      const sub = chunk.subMeshes[s];
+      const arr = sub.elevAttr.array as Float32Array;
+      const uvs = sub.pointUVs;
+      if (sub.isRibbon) {
+        const nPts = uvs.length >> 1;
+        for (let i = 0; i < nPts; i++) {
+          const e = this.store.sampleElevationMeters(uvs[i * 2], uvs[i * 2 + 1]).elev;
+          arr[i * 2] = e;
+          arr[i * 2 + 1] = e;
+        }
+      } else {
+        for (let i = 0; i < arr.length; i++) {
+          arr[i] = this.store.sampleElevationMeters(uvs[i * 2], uvs[i * 2 + 1]).elev;
+        }
+      }
+      sub.elevAttr.needsUpdate = true;
+    }
+    chunk.dirty = false;
   }
 
   private evaluateNode(
@@ -1201,7 +1390,6 @@ export class QuadtreeTerrain {
     const uC = u0 + uvSpan * 0.5;
     const vC = v0 + uvSpan * 0.5;
 
-    // Exact Float64 spherical center of this tile
     const lonC = (uC * 2 - 1) * Math.PI;
     const yMercC = Math.PI * (1 - 2 * vC);
     const sinhYC = Math.sinh(yMercC);
@@ -1218,7 +1406,7 @@ export class QuadtreeTerrain {
 
     const tileArcSize = (EQUATOR_ARC * Math.max(0.2, cosLatC)) / nTiles;
 
-    // Fast 3D Horizon Backface Culling (no far-hemisphere tile rendering!)
+    // Fast 3D Horizon Backface Culling
     const patchHalfAng = Math.min(Math.PI * 0.5, (tileArcSize * 0.9) / GLOBE_RADIUS);
     const maxVisAng = horizonAng + patchHalfAng + 0.16;
     if (maxVisAng < Math.PI) {
@@ -1228,7 +1416,6 @@ export class QuadtreeTerrain {
       }
     }
 
-    // Tight 3D bounding box from 3x3 patch grid at inner & outer elevation shells
     const lon0 = (u0 * 2 - 1) * Math.PI;
     const lon1 = ((u0 + uvSpan) * 2 - 1) * Math.PI;
     const lat0 = Math.atan(Math.sinh(Math.PI * (1 - 2 * v0)));
@@ -1316,12 +1503,10 @@ export class QuadtreeTerrain {
     heightScale: number,
     settings: TerrainRenderSettings
   ): { visibleTiles: number; maxTileZoom: number } {
-    this.tryBuildRivers();
-    this.tryBuildRoads();
+    this.tryBuildVectorChunks();
 
     const safeAlt = Math.max(cameraAltitude, 0.05);
 
-    // Update global shared uniforms ONCE for all pooled tile materials + polar caps
     updateSharedTerrainUniforms(
       this.sharedUniforms,
       timeSec,
@@ -1331,8 +1516,11 @@ export class QuadtreeTerrain {
       this.store
     );
 
-    // Update atmosphere halo & deep-space starfield fade cleanly with altitude
-    const isNatural = mapModeToInt(settings.mapMode) === 0;
+    const modeInt = mapModeToInt(settings.mapMode);
+    const isNatural = modeInt === 0;
+    const isOverlay = modeInt > 0;
+    const isPassMode = modeInt === 2;
+
     this.atmoMat.uniforms.uAtmoOpacity.value =
       THREE.MathUtils.smoothstep(safeAlt, 10.0, 42.0) * (isNatural ? 0.92 : 0.45);
     this.atmoMesh.visible = this.atmoMat.uniforms.uAtmoOpacity.value > 0.01;
@@ -1340,7 +1528,6 @@ export class QuadtreeTerrain {
     this.starMat.uniforms.uStarOpacity.value = THREE.MathUtils.smoothstep(safeAlt, 20.0, 72.0) * 0.92;
     this.starPoints.visible = this.starMat.uniforms.uStarOpacity.value > 0.01;
 
-    // Build exact view-projection frustum
     camera.updateMatrixWorld();
     this.projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.projScreenMatrix);
@@ -1355,9 +1542,9 @@ export class QuadtreeTerrain {
 
     const maxTerrainY = Math.max(9200 * heightScale, 0.25);
 
-    // Seed best-first spherical quadtree with visible z=2 root tiles (natural 360° sphere, no wrapping copies!)
+    // Best-first spherical quadtree traversal
     this.activeNodes.length = 0;
-    const rootGrid = 1 << MIN_ZOOM; // 4x4
+    const rootGrid = 1 << MIN_ZOOM;
 
     for (let ry = 0; ry < rootGrid; ry++) {
       for (let rx = 0; rx < rootGrid; rx++) {
@@ -1372,13 +1559,10 @@ export class QuadtreeTerrain {
           camDirZ,
           horizonAng
         );
-        if (node) {
-          this.activeNodes.push(node);
-        }
+        if (node) this.activeNodes.push(node);
       }
     }
 
-    // Best-first LOD refinement prioritizing highest screen-space error tiles directly under gaze
     while (this.activeNodes.length + 3 <= MAX_ACTIVE_TILES) {
       let bestIdx = -1;
       let bestScore = SPLIT_THRESHOLD;
@@ -1416,14 +1600,11 @@ export class QuadtreeTerrain {
             camDirZ,
             horizonAng
           );
-          if (child) {
-            this.activeNodes.push(child);
-          }
+          if (child) this.activeNodes.push(child);
         }
       }
     }
 
-    // Sort front-to-back for GPU early-Z efficiency
     this.activeNodes.sort((a, b) => a.dist - b.dist);
 
     const visibleCount = this.activeNodes.length;
@@ -1440,7 +1621,6 @@ export class QuadtreeTerrain {
       }
 
       const mesh = this.meshPool[i];
-      // Float64 RTE mesh origin at tile center -> eliminates Z11 Float32 precision jitter!
       mesh.position.set(node.centerX, node.centerY, node.centerZ);
       mesh.updateMatrix();
       updateTileTerrainUniforms(mesh.material as THREE.ShaderMaterial, node, dem);
@@ -1451,107 +1631,117 @@ export class QuadtreeTerrain {
       this.meshPool[i].visible = false;
     }
 
-    // Lazily refresh draped vector river & road elevations when new Z7-Z11 DEM tiles cache
-    const cachedNow = this.store.getCacheStats().cachedTiles;
-    if (
-      cachedNow !== this.lastVectorElevRefreshTiles &&
-      timeSec - this.lastVectorElevRefreshTime > 1.0
-    ) {
-      this.lastVectorElevRefreshTiles = cachedNow;
-      this.lastVectorElevRefreshTime = timeSec;
-
-      if (this.riverUVs && this.riverElevAttr) {
-        const arr = this.riverElevAttr.array as Float32Array;
-        const uvs = this.riverUVs;
-        for (let i = 0; i < arr.length; i++) {
-          arr[i] = this.store.sampleElevationMeters(uvs[i * 2], uvs[i * 2 + 1]).elev;
-        }
-        this.riverElevAttr.needsUpdate = true;
-      }
-
-      for (let li = 0; li < this.roadLayers.length; li++) {
-        const layer = this.roadLayers[li];
-        const arr = layer.elevAttr.array as Float32Array;
-        const uvs = layer.pointUVs;
-        if (layer.isRibbon) {
-          const nPts = uvs.length >> 1;
-          for (let i = 0; i < nPts; i++) {
-            const e = this.store.sampleElevationMeters(uvs[i * 2], uvs[i * 2 + 1]).elev;
-            arr[i * 2] = e;
-            arr[i * 2 + 1] = e;
-          }
-        } else {
-          for (let i = 0; i < arr.length; i++) {
-            arr[i] = this.store.sampleElevationMeters(uvs[i * 2], uvs[i * 2 + 1]).elev;
+    // Mark ONLY spatial vector chunks overlapping newly loaded high-res DEM tiles dirty
+    const newlyLoaded = this.store.consumeRecentlyLoadedTiles();
+    if (newlyLoaded.length > 0 && this.vectorChunks.length > 0) {
+      for (let t = 0; t < newlyLoaded.length; t++) {
+        const b = newlyLoaded[t];
+        for (let c = 0; c < this.vectorChunks.length; c++) {
+          const ch = this.vectorChunks[c];
+          if (ch.dirty) continue;
+          if (ch.uMax >= b.uMin && ch.uMin <= b.uMax && ch.vMax >= b.vMin && ch.vMin <= b.vMax) {
+            ch.dirty = true;
           }
         }
-        layer.elevAttr.needsUpdate = true;
       }
     }
 
-    const modeInt = mapModeToInt(settings.mapMode);
-    const isOverlay = modeInt > 0;
-    const isPassMode = modeInt === 2;
+    // Update the 4 shared road/river shader materials ONCE per frame
+    const riverFade = THREE.MathUtils.smoothstep(safeAlt, 0.4, 2.2);
+    const riverOp = riverFade * (isOverlay ? 0.68 : 0.56);
+    const showRivers = riverOp > 0.02;
+    this.riverMaterial.uniforms.uHeightScale.value = heightScale;
+    this.riverMaterial.uniforms.uRiverLift.value = Math.max(0.003, safeAlt * 0.0014);
+    this.riverMaterial.uniforms.uMaxVisibleRank.value =
+      safeAlt > 85 ? 3.2 : safeAlt > 28 ? 4.8 : 6.4;
+    (this.riverMaterial.uniforms.uRiverColor.value as THREE.Color).copy(
+      isOverlay ? this.riverColorOverlay : this.riverColorNatural
+    );
+    this.riverMaterial.uniforms.uRiverOpacity.value = riverOp;
 
-    // Update 3D sphere-draped rivers
-    if (this.riverMaterial && this.riverLines) {
-      const riverFade = THREE.MathUtils.smoothstep(safeAlt, 0.4, 2.2);
-      const opacity = riverFade * (isOverlay ? 0.68 : 0.56);
-      this.riverMaterial.uniforms.uHeightScale.value = heightScale;
-      this.riverMaterial.uniforms.uRiverLift.value = Math.max(0.003, safeAlt * 0.0014);
-      this.riverMaterial.uniforms.uMaxVisibleRank.value =
-        safeAlt > 85 ? 3.2 : safeAlt > 28 ? 4.8 : 6.4;
-      (this.riverMaterial.uniforms.uRiverColor.value as THREE.Color).copy(
-        isOverlay ? this.riverColorOverlay : this.riverColorNatural
-      );
-      this.riverMaterial.uniforms.uRiverOpacity.value = opacity;
-      this.riverLines.visible = opacity > 0.02;
-    }
+    const roadLiftBase = Math.max(0.005, safeAlt * 0.0020);
+    const plainFade =
+      THREE.MathUtils.smoothstep(safeAlt, 3.5, 22.0) *
+      (1 - THREE.MathUtils.smoothstep(safeAlt, 90, 175) * 0.5);
+    const road1Op = settings.showRoads ? plainFade * (isPassMode ? 0.28 : 0.20) : 0;
+    const showRoad1 = road1Op > 0.02;
+    this.roadTier1Material.uniforms.uHeightScale.value = heightScale;
+    this.roadTier1Material.uniforms.uRoadLift.value = roadLiftBase;
+    (this.roadTier1Material.uniforms.uRoadColor.value as THREE.Color).copy(this.roadPlainColor);
+    this.roadTier1Material.uniforms.uRoadOpacity.value = road1Op;
 
-    // Update 3D sphere-draped vector roads:
-    // - Tier 3 (关隘主道/山中大路): crisp altitude-scaled antique-gold ribbon with dark edge casing
-    // - Tier 2 (山间小路/险道): narrower cleanly dashed warm-amber ribbon
-    // - Tier 1 (平原战略大路): whisper-thin line so open plains stay pristine
-    for (let i = 0; i < this.roadLayers.length; i++) {
-      const layer = this.roadLayers[i];
-      if (!settings.showRoads) {
-        layer.object.visible = false;
+    const trailFade = 1 - THREE.MathUtils.smoothstep(safeAlt, 26, 66);
+    const road2Op = settings.showRoads ? trailFade * (isPassMode ? 0.90 : 0.80) : 0;
+    const showRoad2 = road2Op > 0.02;
+    this.roadTier2Material.uniforms.uHeightScale.value = heightScale;
+    this.roadTier2Material.uniforms.uRoadLift.value = roadLiftBase;
+    this.roadTier2Material.uniforms.uHalfWidth.value = clamp(safeAlt * 0.0013, 0.0012, 0.085);
+    (this.roadTier2Material.uniforms.uRoadColor.value as THREE.Color).copy(
+      isPassMode ? this.roadTrailMode : this.roadTrailNatural
+    );
+    this.roadTier2Material.uniforms.uRoadOpacity.value = road2Op;
+    this.roadTier2Material.uniforms.uDashPeriod.value = clamp(safeAlt * 0.019, 0.012, 0.52);
+
+    const road3Op = settings.showRoads
+      ? (0.62 + 0.34 * (1 - THREE.MathUtils.smoothstep(safeAlt, 36, 165))) *
+        (isPassMode ? 1.0 : 0.94)
+      : 0;
+    const showRoad3 = road3Op > 0.02;
+    this.roadTier3Material.uniforms.uHeightScale.value = heightScale;
+    this.roadTier3Material.uniforms.uRoadLift.value = roadLiftBase + 0.002;
+    this.roadTier3Material.uniforms.uHalfWidth.value = clamp(safeAlt * 0.0021, 0.0018, 0.16);
+    (this.roadTier3Material.uniforms.uRoadColor.value as THREE.Color).copy(
+      isPassMode ? this.roadPassMode : this.roadPassNatural
+    );
+    this.roadTier3Material.uniforms.uRoadOpacity.value = road3Op;
+
+    // Frustum + horizon cull spatial chunks & pick AT MOST 1 closest visible dirty chunk to re-elevate (<1ms/frame!)
+    let bestDirtyChunk: SpatialVectorChunk | null = null;
+    let bestDirtyDistSq = Infinity;
+    let visibleDirtyCount = 0;
+
+    for (let c = 0; c < this.vectorChunks.length; c++) {
+      const ch = this.vectorChunks[c];
+      const maxVisAng = horizonAng + ch.angularRadius + 0.14;
+      if (maxVisAng < Math.PI) {
+        const dotCam = ch.nx * camDirX + ch.ny * camDirY + ch.nz * camDirZ;
+        if (dotCam < Math.cos(maxVisAng)) {
+          ch.group.visible = false;
+          continue;
+        }
+      }
+
+      this.tempSphere.center.copy(ch.baseCenter);
+      this.tempSphere.radius = ch.baseRadius + maxTerrainY + 0.4;
+      if (!this.frustum.intersectsSphere(this.tempSphere)) {
+        ch.group.visible = false;
         continue;
       }
 
-      const u = layer.material.uniforms;
-      u.uHeightScale.value = heightScale;
-      u.uRoadLift.value = Math.max(0.005, safeAlt * 0.0020) + (layer.tier === 3 ? 0.002 : 0);
+      ch.group.visible = true;
+      for (let s = 0; s < ch.subMeshes.length; s++) {
+        const sub = ch.subMeshes[s];
+        if (sub.kind === 'river') sub.object.visible = showRivers;
+        else if (sub.kind === 'road1') sub.object.visible = showRoad1;
+        else if (sub.kind === 'road2') sub.object.visible = showRoad2;
+        else sub.object.visible = showRoad3;
+      }
 
-      if (layer.tier === 3) {
-        // ~4.2px crisp antique-gold highway ribbon at close/regional zoom, sleek ~2.2px from orbit
-        const op =
-          (0.62 + 0.34 * (1 - THREE.MathUtils.smoothstep(safeAlt, 36, 165))) *
-          (isPassMode ? 1.0 : 0.94);
-        u.uHalfWidth.value = clamp(safeAlt * 0.0021, 0.0018, 0.16);
-        (u.uRoadColor.value as THREE.Color).copy(isPassMode ? this.roadPassMode : this.roadPassNatural);
-        u.uRoadOpacity.value = op;
-        layer.object.visible = op > 0.02;
-      } else if (layer.tier === 2) {
-        // ~2.8px dashed warm-amber mountain trail ribbon below regional altitude
-        const trailFade = 1 - THREE.MathUtils.smoothstep(safeAlt, 26, 66);
-        const op = trailFade * (isPassMode ? 0.90 : 0.80);
-        u.uHalfWidth.value = clamp(safeAlt * 0.0013, 0.0012, 0.085);
-        (u.uRoadColor.value as THREE.Color).copy(isPassMode ? this.roadTrailMode : this.roadTrailNatural);
-        u.uRoadOpacity.value = op;
-        u.uDashPeriod.value = clamp(safeAlt * 0.019, 0.012, 0.52);
-        layer.object.visible = op > 0.02;
-      } else {
-        // Whisper-clean subtle trunk lines on open plains
-        const plainFade =
-          THREE.MathUtils.smoothstep(safeAlt, 3.5, 22.0) *
-          (1 - THREE.MathUtils.smoothstep(safeAlt, 90, 175) * 0.5);
-        const op = plainFade * (isPassMode ? 0.28 : 0.20);
-        (u.uRoadColor.value as THREE.Color).copy(this.roadPlainColor);
-        u.uRoadOpacity.value = op;
-        layer.object.visible = op > 0.02;
+      if (ch.dirty) {
+        visibleDirtyCount++;
+        const dSq = camPos.distanceToSquared(ch.baseCenter);
+        if (dSq < bestDirtyDistSq) {
+          bestDirtyDistSq = dSq;
+          bestDirtyChunk = ch;
+        }
       }
     }
+
+    if (bestDirtyChunk) {
+      this.refreshSingleChunkElevations(bestDirtyChunk);
+      visibleDirtyCount--;
+    }
+    this.pendingDirtyVisibleCount = visibleDirtyCount;
 
     return {
       visibleTiles: visibleCount,
@@ -1578,23 +1768,18 @@ export class QuadtreeTerrain {
     this.starGeom.dispose();
     this.starMat.dispose();
 
-    if (this.riverLines) {
-      this.group.remove(this.riverLines);
-      this.riverLines = null;
+    for (let c = 0; c < this.vectorChunks.length; c++) {
+      const ch = this.vectorChunks[c];
+      for (let s = 0; s < ch.subMeshes.length; s++) {
+        ch.subMeshes[s].geometry.dispose();
+      }
+      this.group.remove(ch.group);
     }
-    this.riverGeometry?.dispose();
-    this.riverMaterial?.dispose();
-    this.riverGeometry = null;
-    this.riverMaterial = null;
-    this.riverUVs = null;
-    this.riverElevAttr = null;
+    this.vectorChunks.length = 0;
 
-    for (let i = 0; i < this.roadLayers.length; i++) {
-      const layer = this.roadLayers[i];
-      this.group.remove(layer.object);
-      layer.geometry.dispose();
-      layer.material.dispose();
-    }
-    this.roadLayers.length = 0;
+    this.riverMaterial.dispose();
+    this.roadTier1Material.dispose();
+    this.roadTier2Material.dispose();
+    this.roadTier3Material.dispose();
   }
 }

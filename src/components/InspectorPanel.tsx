@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import {
   X,
   Mountain,
@@ -106,7 +106,7 @@ function formatMoveCost(terrain: TerrainInfo): string {
   return `${Number(terrain.moveCost.toFixed(1))}×`;
 }
 
-export function InspectorPanel({
+export const InspectorPanel = memo(function InspectorPanel({
   terrain,
   reconPins,
   onClose,
@@ -491,4 +491,4 @@ export function InspectorPanel({
       </div>
     </aside>
   );
-}
+});

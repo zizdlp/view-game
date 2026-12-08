@@ -1,4 +1,4 @@
-import { forwardRef, useImperativeHandle, useRef } from 'react';
+import { forwardRef, memo, useImperativeHandle, useRef } from 'react';
 import { Flag, Shield, Waves } from 'lucide-react';
 import { EARTH_LANDMARKS } from '../data/landmarks';
 import type { ProjectedLabel } from '../engine/EarthScene';
@@ -17,75 +17,100 @@ interface MapLabelsOverlayProps {
   onSelectPin: (pin: ReconPin) => void;
 }
 
-export const MapLabelsOverlay = forwardRef<
+interface LabelDomCache {
+  vis: boolean;
+  qx: number;
+  qy: number;
+  qop: number;
+}
+
+function applyProjectedBatch(
+  items: ProjectedLabel[],
+  nodes: Map<string, HTMLDivElement>,
+  cache: Map<string, LabelDomCache>,
+  seen: Set<string>
+): void {
+  seen.clear();
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    seen.add(item.id);
+    const el = nodes.get(item.id);
+    if (!el) continue;
+
+    let st = cache.get(item.id);
+    if (!st) {
+      st = { vis: false, qx: -999999, qy: -999999, qop: -1 };
+      cache.set(item.id, st);
+    }
+
+    if (!item.visible || item.opacity <= 0.01) {
+      if (st.vis) {
+        st.vis = false;
+        st.qop = 0;
+        el.style.visibility = 'hidden';
+        el.style.opacity = '0';
+      }
+      continue;
+    }
+
+    const qx = Math.round(item.x * 2);
+    const qy = Math.round(item.y * 2);
+    const qop = Math.round(item.opacity * 50);
+
+    if (!st.vis) {
+      st.vis = true;
+      el.style.visibility = 'visible';
+    }
+    if (qx !== st.qx || qy !== st.qy) {
+      st.qx = qx;
+      st.qy = qy;
+      el.style.transform = `translate3d(${(qx * 0.5).toFixed(1)}px, ${(qy * 0.5).toFixed(1)}px, 0)`;
+    }
+    if (qop !== st.qop) {
+      st.qop = qop;
+      el.style.opacity = (qop * 0.02).toFixed(2);
+    }
+  }
+
+  nodes.forEach((el, id) => {
+    if (seen.has(id)) return;
+    const st = cache.get(id);
+    if (st && st.vis) {
+      st.vis = false;
+      st.qop = 0;
+      el.style.visibility = 'hidden';
+      el.style.opacity = '0';
+    }
+  });
+}
+
+const MapLabelsOverlayInner = forwardRef<
   MapLabelsOverlayHandle,
   MapLabelsOverlayProps
 >(function MapLabelsOverlay({ reconPins, onSelectLandmark, onSelectPin }, ref) {
   const landmarkNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const pinNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const landmarkCacheRef = useRef<Map<string, LabelDomCache>>(new Map());
+  const pinCacheRef = useRef<Map<string, LabelDomCache>>(new Map());
   const seenIdsRef = useRef<Set<string>>(new Set());
 
   useImperativeHandle(
     ref,
     () => ({
       updatePositions(landmarks: ProjectedLabel[], pins: ProjectedLabel[]) {
-        const seen = seenIdsRef.current;
-
-        // 1. Update Earth landmarks imperatively (0 React renders)
-        seen.clear();
-        for (let i = 0; i < landmarks.length; i++) {
-          const item = landmarks[i];
-          seen.add(item.id);
-          const el = landmarkNodesRef.current.get(item.id);
-          if (!el) continue;
-
-          if (!item.visible || item.opacity <= 0.01) {
-            if (el.style.display !== 'none') {
-              el.style.display = 'none';
-            }
-            continue;
-          }
-
-          if (el.style.display !== 'block') {
-            el.style.display = 'block';
-          }
-          el.style.transform = `translate3d(${item.x.toFixed(1)}px, ${item.y.toFixed(1)}px, 0)`;
-          el.style.opacity = item.opacity.toFixed(3);
-        }
-
-        landmarkNodesRef.current.forEach((el, id) => {
-          if (!seen.has(id) && el.style.display !== 'none') {
-            el.style.display = 'none';
-          }
-        });
-
-        // 2. Update user Recon Pass pins imperatively
-        seen.clear();
-        for (let i = 0; i < pins.length; i++) {
-          const item = pins[i];
-          seen.add(item.id);
-          const el = pinNodesRef.current.get(item.id);
-          if (!el) continue;
-
-          if (!item.visible || item.opacity <= 0.01) {
-            if (el.style.display !== 'none') {
-              el.style.display = 'none';
-            }
-            continue;
-          }
-
-          if (el.style.display !== 'block') {
-            el.style.display = 'block';
-          }
-          el.style.transform = `translate3d(${item.x.toFixed(1)}px, ${item.y.toFixed(1)}px, 0)`;
-          el.style.opacity = item.opacity.toFixed(3);
-        }
-
-        pinNodesRef.current.forEach((el, id) => {
-          if (!seen.has(id) && el.style.display !== 'none') {
-            el.style.display = 'none';
-          }
-        });
+        applyProjectedBatch(
+          landmarks,
+          landmarkNodesRef.current,
+          landmarkCacheRef.current,
+          seenIdsRef.current
+        );
+        applyProjectedBatch(
+          pins,
+          pinNodesRef.current,
+          pinCacheRef.current,
+          seenIdsRef.current
+        );
       },
     }),
     []
@@ -103,6 +128,7 @@ export const MapLabelsOverlay = forwardRef<
               landmarkNodesRef.current.set(lm.id, el);
             } else {
               landmarkNodesRef.current.delete(lm.id);
+              landmarkCacheRef.current.delete(lm.id);
             }
           }}
         >
@@ -146,6 +172,7 @@ export const MapLabelsOverlay = forwardRef<
               pinNodesRef.current.set(pin.id, el);
             } else {
               pinNodesRef.current.delete(pin.id);
+              pinCacheRef.current.delete(pin.id);
             }
           }}
         >
@@ -164,3 +191,5 @@ export const MapLabelsOverlay = forwardRef<
     </div>
   );
 });
+
+export const MapLabelsOverlay = memo(MapLabelsOverlayInner);

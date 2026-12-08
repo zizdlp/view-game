@@ -34,6 +34,13 @@ export interface RoadSegment {
   uvs: Float32Array;
 }
 
+export interface TileUVBounds {
+  uMin: number;
+  uMax: number;
+  vMin: number;
+  vMax: number;
+}
+
 interface CachedDemTile {
   key: string;
   z: number;
@@ -41,7 +48,7 @@ interface CachedDemTile {
   y: number;
   intKey: number;
   texture: THREE.DataTexture;
-  pixels: Uint8ClampedArray;
+  elevs: Float32Array;
   size: number;
   lastUsed: number;
 }
@@ -61,7 +68,7 @@ const MAX_CONCURRENT_LOADS = 8;
 const MAX_QUEUE_SIZE = 48;
 const FAILED_RETRY_MS = 60_000;
 const TILE_PIXEL_SIZE = 256;
-const ROAD_CPU_SIZE = 2048;
+const ROAD_TEX_SIZE = 2048;
 const ROAD_BIN_MAGIC = 0x524f4144; // "ROAD"
 
 interface BiomeMeta {
@@ -88,8 +95,69 @@ const BIOME_META: Record<BiomeId, BiomeMeta> = {
   polar_ice: { nameZh: '极地冰原', nameEn: 'Polar Ice', color: '#e6f0f8' },
 };
 
-function decodeTerrariumBytes(r: number, g: number, b: number): number {
-  return r * 256 + g + b / 256 - 32768;
+let cachedFloatLinearSupport: boolean | null = null;
+
+function probeFloatLinearSupport(): boolean {
+  if (cachedFloatLinearSupport !== null) return cachedFloatLinearSupport;
+  if (typeof document === 'undefined') {
+    cachedFloatLinearSupport = false;
+    return false;
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    const gl = canvas.getContext('webgl2');
+    const supported = Boolean(gl && gl.getExtension('OES_texture_float_linear'));
+    gl?.getExtension('WEBGL_lose_context')?.loseContext();
+    cachedFloatLinearSupport = supported;
+    return supported;
+  } catch {
+    cachedFloatLinearSupport = false;
+    return false;
+  }
+}
+
+function decodeTerrariumToFloat32(rgba: Uint8ClampedArray, width: number, height: number): Float32Array {
+  const count = width * height;
+  const out = new Float32Array(count);
+  for (let i = 0, j = 0; i < count; i++, j += 4) {
+    out[i] = rgba[j] * 256 + rgba[j + 1] + rgba[j + 2] * 0.00390625 - 32768;
+  }
+  return out;
+}
+
+function createDemTexture(
+  rgba: Uint8ClampedArray,
+  elevs: Float32Array,
+  width: number,
+  height: number,
+  isBase: boolean,
+  useFloat: boolean
+): THREE.DataTexture {
+  if (useFloat) {
+    const tex = new THREE.DataTexture(elevs, width, height, THREE.RedFormat, THREE.FloatType);
+    tex.flipY = false;
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.wrapS = isBase ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  const tex = new THREE.DataTexture(rgba, width, height, THREE.RGBAFormat);
+  tex.flipY = false;
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.wrapS = isBase ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function paethPredictor(a: number, b: number, c: number): number {
@@ -318,15 +386,29 @@ function extractImagePixels(
   }
   ctx.clearRect(0, 0, width, height);
   ctx.drawImage(img, 0, 0, width, height);
+  // getImageData() already allocates a fresh owned Uint8ClampedArray — zero redundant copy!
   const imageData = ctx.getImageData(0, 0, width, height);
   return {
-    pixels: new Uint8ClampedArray(imageData.data),
+    pixels: imageData.data,
     width,
     height,
   };
 }
 
-function createFallbackDemTexture(): THREE.DataTexture {
+function createFallbackDemTexture(useFloat: boolean): THREE.DataTexture {
+  if (useFloat) {
+    const data = new Float32Array([0]);
+    const tex = new THREE.DataTexture(data, 1, 1, THREE.RedFormat, THREE.FloatType);
+    tex.flipY = false;
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
   const data = new Uint8Array([128, 0, 0, 255]);
   const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat);
   tex.flipY = false;
@@ -355,6 +437,8 @@ function createFallbackColorTexture(r: number, g: number, b: number, a: number):
 }
 
 export class TerrainDataStore {
+  readonly demIsFloat: boolean;
+
   baseDemTexture: THREE.Texture | null = null;
   biomeTexture: THREE.Texture | null = null;
   albedoTexture: THREE.Texture | null = null;
@@ -367,7 +451,7 @@ export class TerrainDataStore {
   private fallbackAlbedoTexture: THREE.DataTexture;
   private fallbackRoadsTexture: THREE.DataTexture;
 
-  private baseDemPixels: Uint8ClampedArray | null = null;
+  private baseDemElevs: Float32Array | null = null;
   private baseDemWidth = 0;
   private baseDemHeight = 0;
 
@@ -392,16 +476,30 @@ export class TerrainDataStore {
 
   private lruTick = 0;
   private requestTick = 0;
+  private dataRevision = 0;
+  private recentlyLoadedBounds: TileUVBounds[] = [];
   private disposed = false;
 
   private tileCanvas: HTMLCanvasElement | null = null;
   private tileCtx: CanvasRenderingContext2D | null = null;
 
   constructor() {
-    this.fallbackDemTexture = createFallbackDemTexture();
+    this.demIsFloat = probeFloatLinearSupport();
+    this.fallbackDemTexture = createFallbackDemTexture(this.demIsFloat);
     this.fallbackBiomeTexture = createFallbackColorTexture(0, 76, 128, 0);
     this.fallbackAlbedoTexture = createFallbackColorTexture(28, 68, 96, 255);
     this.fallbackRoadsTexture = createFallbackColorTexture(0, 0, 0, 255);
+  }
+
+  getDataRevision(): number {
+    return this.dataRevision;
+  }
+
+  consumeRecentlyLoadedTiles(): TileUVBounds[] {
+    if (this.recentlyLoadedBounds.length === 0) return [];
+    const out = this.recentlyLoadedBounds;
+    this.recentlyLoadedBounds = [];
+    return out;
   }
 
   getSafeBaseDemTexture(): THREE.Texture {
@@ -438,25 +536,21 @@ export class TerrainDataStore {
     if (this.disposed) return;
 
     const demDecoded = extractImagePixels(demImg);
-    this.baseDemPixels = demDecoded.pixels;
     this.baseDemWidth = demDecoded.width;
     this.baseDemHeight = demDecoded.height;
-
-    const baseDemTex = new THREE.DataTexture(
-      this.baseDemPixels,
+    this.baseDemElevs = decodeTerrariumToFloat32(
+      demDecoded.pixels,
+      this.baseDemWidth,
+      this.baseDemHeight
+    );
+    this.baseDemTexture = createDemTexture(
+      demDecoded.pixels,
+      this.baseDemElevs,
       this.baseDemWidth,
       this.baseDemHeight,
-      THREE.RGBAFormat
+      true,
+      this.demIsFloat
     );
-    baseDemTex.flipY = false;
-    baseDemTex.generateMipmaps = false;
-    baseDemTex.minFilter = THREE.NearestFilter;
-    baseDemTex.magFilter = THREE.NearestFilter;
-    baseDemTex.wrapS = THREE.RepeatWrapping;
-    baseDemTex.wrapT = THREE.ClampToEdgeWrapping;
-    baseDemTex.colorSpace = THREE.NoColorSpace;
-    baseDemTex.needsUpdate = true;
-    this.baseDemTexture = baseDemTex;
 
     // Raw unpremultiplied RGBA bytes for BOTH CPU sampling and GPU DataTexture
     this.biomePixels = biomeDecoded.pixels;
@@ -492,26 +586,38 @@ export class TerrainDataStore {
     this.albedoTexture = albedoTex;
 
     if (roadsImg) {
-      // GPU receives crisp full-res 4096x4096 RGB texture; CPU keeps compact 2048x2048 buffer
-      const roadsTex = new THREE.Texture(roadsImg);
+      // Downscale to 2048x2048 once and share between CPU & GPU (~16MB VRAM vs ~85MB for 4096+mips)
+      const roadsDecoded = extractImagePixels(
+        roadsImg,
+        undefined,
+        undefined,
+        ROAD_TEX_SIZE,
+        ROAD_TEX_SIZE
+      );
+      this.roadsPixels = roadsDecoded.pixels;
+      this.roadsWidth = roadsDecoded.width;
+      this.roadsHeight = roadsDecoded.height;
+
+      const roadsTex = new THREE.DataTexture(
+        this.roadsPixels,
+        this.roadsWidth,
+        this.roadsHeight,
+        THREE.RGBAFormat
+      );
       roadsTex.flipY = false;
-      roadsTex.generateMipmaps = true;
-      roadsTex.minFilter = THREE.LinearMipmapLinearFilter;
+      roadsTex.generateMipmaps = false;
+      roadsTex.minFilter = THREE.LinearFilter;
       roadsTex.magFilter = THREE.LinearFilter;
       roadsTex.wrapS = THREE.RepeatWrapping;
       roadsTex.wrapT = THREE.ClampToEdgeWrapping;
       roadsTex.colorSpace = THREE.NoColorSpace;
       roadsTex.needsUpdate = true;
       this.roadsTexture = roadsTex;
-
-      const roadsCpu = extractImagePixels(roadsImg, undefined, undefined, ROAD_CPU_SIZE, ROAD_CPU_SIZE);
-      this.roadsPixels = roadsCpu.pixels;
-      this.roadsWidth = roadsCpu.width;
-      this.roadsHeight = roadsCpu.height;
     }
 
     this.rivers = Array.isArray(riversJson) ? riversJson : [];
     this.roadSegments = roadsBin ? parseRoadsBinary(roadsBin) : [];
+    this.dataRevision++;
 
     this.tileCanvas = document.createElement('canvas');
     this.tileCanvas.width = TILE_PIXEL_SIZE;
@@ -659,22 +765,18 @@ export class TerrainDataStore {
       .then((img) => {
         if (this.disposed) return;
         const decoded = extractImagePixels(img, this.tileCanvas ?? undefined, this.tileCtx);
-        const tex = new THREE.DataTexture(
+        const elevs = decodeTerrariumToFloat32(decoded.pixels, decoded.width, decoded.height);
+        const tex = createDemTexture(
           decoded.pixels,
+          elevs,
           decoded.width,
           decoded.height,
-          THREE.RGBAFormat
+          false,
+          this.demIsFloat
         );
-        tex.flipY = false;
-        tex.generateMipmaps = false;
-        tex.minFilter = THREE.NearestFilter;
-        tex.magFilter = THREE.NearestFilter;
-        tex.wrapS = THREE.ClampToEdgeWrapping;
-        tex.wrapT = THREE.ClampToEdgeWrapping;
-        tex.colorSpace = THREE.NoColorSpace;
-        tex.needsUpdate = true;
 
-        const intKey = y * (1 << z) + x;
+        const n = 1 << z;
+        const intKey = y * n + x;
         const entry: CachedDemTile = {
           key,
           z,
@@ -682,7 +784,7 @@ export class TerrainDataStore {
           y,
           intKey,
           texture: tex,
-          pixels: decoded.pixels,
+          elevs,
           size: decoded.width,
           lastUsed: ++this.lruTick,
         };
@@ -693,6 +795,14 @@ export class TerrainDataStore {
           this.maxCachedZoom = z;
         }
         this.failedAt.delete(key);
+        this.dataRevision++;
+        const invN = 1 / n;
+        this.recentlyLoadedBounds.push({
+          uMin: x * invN,
+          uMax: (x + 1) * invN,
+          vMin: y * invN,
+          vMax: (y + 1) * invN,
+        });
         this.evictIfNeeded();
       })
       .catch(() => {
@@ -734,8 +844,8 @@ export class TerrainDataStore {
     this.maxCachedZoom = maxZ;
   }
 
-  private sampleDemBufferBilinear(
-    pixels: Uint8ClampedArray,
+  private sampleFloatBufferBilinear(
+    elevs: Float32Array,
     width: number,
     height: number,
     u: number,
@@ -757,15 +867,12 @@ export class TerrainDataStore {
     const y0 = clamp(y0Raw, 0, maxY);
     const y1 = clamp(y0Raw + 1, 0, maxY);
 
-    const i00 = (y0 * width + x0) * 4;
-    const i10 = (y0 * width + x1) * 4;
-    const i01 = (y1 * width + x0) * 4;
-    const i11 = (y1 * width + x1) * 4;
-
-    const h00 = decodeTerrariumBytes(pixels[i00], pixels[i00 + 1], pixels[i00 + 2]);
-    const h10 = decodeTerrariumBytes(pixels[i10], pixels[i10 + 1], pixels[i10 + 2]);
-    const h01 = decodeTerrariumBytes(pixels[i01], pixels[i01 + 1], pixels[i01 + 2]);
-    const h11 = decodeTerrariumBytes(pixels[i11], pixels[i11 + 1], pixels[i11 + 2]);
+    const row0 = y0 * width;
+    const row1 = y1 * width;
+    const h00 = elevs[row0 + x0];
+    const h10 = elevs[row0 + x1];
+    const h01 = elevs[row1 + x0];
+    const h11 = elevs[row1 + x1];
 
     const hx0 = h00 + (h10 - h00) * tx;
     const hx1 = h01 + (h11 - h01) * tx;
@@ -788,8 +895,8 @@ export class TerrainDataStore {
       if (tile) {
         const lu = fx - tx;
         const lv = fy - ty;
-        const elev = this.sampleDemBufferBilinear(
-          tile.pixels,
+        const elev = this.sampleFloatBufferBilinear(
+          tile.elevs,
           tile.size,
           tile.size,
           lu,
@@ -800,9 +907,9 @@ export class TerrainDataStore {
       }
     }
 
-    if (this.baseDemPixels && this.baseDemWidth > 0 && this.baseDemHeight > 0) {
-      const elev = this.sampleDemBufferBilinear(
-        this.baseDemPixels,
+    if (this.baseDemElevs && this.baseDemWidth > 0 && this.baseDemHeight > 0) {
+      const elev = this.sampleFloatBufferBilinear(
+        this.baseDemElevs,
         this.baseDemWidth,
         this.baseDemHeight,
         uw,
@@ -866,11 +973,6 @@ export class TerrainDataStore {
     };
   }
 
-  /**
-   * Sample road network channels from earth_roads.png (3x3 max neighborhood so clicking
-   * on a narrow mountain pass road or trail reliably detects road presence).
-   * R = main highway (大路), G = mountain trail/secondary (小路), B = mountain ruggedness mask.
-   */
   sampleRoadChannels(u: number, v: number): { mainRoad: number; smallTrail: number; mtnMask: number } {
     if (!this.roadsPixels || this.roadsWidth === 0 || this.roadsHeight === 0) {
       return { mainRoad: 0, smallTrail: 0, mtnMask: 0 };
@@ -923,7 +1025,6 @@ export class TerrainDataStore {
     const { aridity, vegetation, climate, freshwater } = this.sampleBiomeChannels(u, v);
     const { mainRoad, smallTrail, mtnMask } = this.sampleRoadChannels(u, v);
 
-    // Scale-aware true physical slope (matching GPU shader calculation)
     const worldPx = 256 * (1 << Math.max(3, zoom));
     const stepUV = 1 / worldPx;
     const eL = this.sampleElevationMeters(u - stepUV, v).elev;
@@ -1160,7 +1261,6 @@ export class TerrainDataStore {
       };
     }
 
-    // Pass main highway (关隘主道) opens a constrained arterial corridor even across rugged mountains!
     if (roadTier === 'pass_road') {
       return {
         infantryPass: 'chokepoint',
@@ -1171,11 +1271,13 @@ export class TerrainDataStore {
       };
     }
 
-    // Mountain small trail (山间小路): light infantry flanking corridor, armor blocked on steep ridges
     if (roadTier === 'small_trail') {
       return {
         infantryPass: 'chokepoint',
-        armorPass: slopeDeg >= 9.0 || biomeId === 'mountain' || biomeId === 'alpine_peak' ? 'impassable' : 'slow',
+        armorPass:
+          slopeDeg >= 9.0 || biomeId === 'mountain' || biomeId === 'alpine_peak'
+            ? 'impassable'
+            : 'slow',
         navalPassable: false,
         moveCost: applyRoadMove(2.8),
         defenseBonus: slopeDeg >= 10 ? 55 : 35,
@@ -1314,9 +1416,9 @@ export class TerrainDataStore {
     const minNeighborElev = Math.min(eN, eS, eE, eW, eNE, eSW, eNW, eSE);
     const hasWaterPinch = (minNeighborElev <= 0 || freshwater >= 0.35) && maxPeakFlank >= 260;
 
-    // A real main pass road threading through mountain relief is the gold-standard S-grade 关隘!
     if (
-      (roadTier === 'pass_road' && (dualFlank >= 160 || maxPeakFlank >= 240 || slopeDeg >= 6.5 || nearestPassDistKm < 60)) ||
+      (roadTier === 'pass_road' &&
+        (dualFlank >= 160 || maxPeakFlank >= 240 || slopeDeg >= 6.5 || nearestPassDistKm < 60)) ||
       (nearestPassDistKm < 45 && nearestPassName) ||
       dualFlank >= 320 ||
       hasWaterPinch ||
@@ -1471,6 +1573,7 @@ export class TerrainDataStore {
     this.queue.clear();
     this.inFlight.clear();
     this.failedAt.clear();
+    this.recentlyLoadedBounds = [];
 
     for (const tile of this.tileCache.values()) {
       tile.texture.dispose();
@@ -1493,7 +1596,7 @@ export class TerrainDataStore {
     this.biomeTexture = null;
     this.albedoTexture = null;
     this.roadsTexture = null;
-    this.baseDemPixels = null;
+    this.baseDemElevs = null;
     this.biomePixels = null;
     this.roadsPixels = null;
     this.roadSegments = [];

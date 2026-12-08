@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import {
   BookOpen,
@@ -164,7 +164,7 @@ const MODE_TITLES: Record<MapMode, string> = {
   elevation: '海拔高程图例',
 };
 
-export function Minimap({
+export const Minimap = memo(function Minimap({
   mapMode,
   telemetry,
   reconPins,
@@ -443,4 +443,4 @@ export function Minimap({
       </section>
     </div>
   );
-}
+});

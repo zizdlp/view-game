@@ -20,6 +20,7 @@ export interface TerrainRenderSettings {
 export interface SharedTerrainUniforms {
   uTime: { value: number };
   uHeightScale: { value: number };
+  uDemIsFloat: { value: number };
   uMapMode: { value: number };
   uShowHex: { value: number };
   uShowRoads: { value: number };
@@ -52,11 +53,13 @@ export function mapModeToInt(mode: MapMode): number {
 }
 
 const COMMON_DEM_GLSL = /* glsl */ `
+uniform float uDemIsFloat;
+
 float decodeTerrarium(vec3 rgb) {
   return dot(rgb, vec3(65280.0, 255.0, 0.99609375)) - 32768.0;
 }
 
-float sampleDemBilinear(sampler2D demTex, vec2 uv, float texSize) {
+float sampleDemBilinearRGB(sampler2D demTex, vec2 uv, float texSize) {
   vec2 coord = uv * texSize - 0.5;
   vec2 i0 = floor(coord);
   vec2 f = fract(coord);
@@ -77,6 +80,14 @@ float sampleDemBilinear(sampler2D demTex, vec2 uv, float texSize) {
   float hx0 = mix(h00, h10, f.x);
   float hx1 = mix(h01, h11, f.x);
   return mix(hx0, hx1, f.y);
+}
+
+// Fast path: 1 single hardware-bilinear R32F texture fetch (4x fewer fetches than RGB!)
+float sampleDem(sampler2D demTex, vec2 uv, float texSize) {
+  if (uDemIsFloat > 0.5) {
+    return texture2D(demTex, uv).r;
+  }
+  return sampleDemBilinearRGB(demTex, uv, texSize);
 }
 `;
 
@@ -101,7 +112,6 @@ varying vec3 vWorldPos;
 varying vec3 vSphereNormal;
 varying vec2 vMercUV;
 varying vec2 vDemUV;
-varying float vElevM;
 varying float vSkirt;
 
 ${COMMON_DEM_GLSL}
@@ -164,18 +174,16 @@ void main() {
   vec3 centerN = vec3(cLat * sLon, sLat, cLat * cLon);
   vec3 sphereN = normalize(centerN + dN);
 
-  float elevM = sampleDemBilinear(uDemTex, demUV, uDemTexSize);
+  float elevM = sampleDem(uDemTex, demUV, uDemTexSize);
   float skirtDrop = max(uTileArcSize * 0.044, 0.006);
   float dispR = max(elevM, 0.0) * uHeightScale - aSkirt * skirtDrop;
 
-  // Vertex position relative to mesh.position = uTileCenter (Float64 RTE in modelViewMatrix!)
   vec3 localPos = GLOBE_R * dN + sphereN * dispR;
 
   vWorldPos = uTileCenter + localPos;
   vSphereNormal = sphereN;
   vMercUV = mercUV;
   vDemUV = demUV;
-  vElevM = elevM;
   vSkirt = aSkirt;
 
   gl_Position = projectionMatrix * modelViewMatrix * vec4(localPos, 1.0);
@@ -212,14 +220,13 @@ varying vec3 vWorldPos;
 varying vec3 vSphereNormal;
 varying vec2 vMercUV;
 varying vec2 vDemUV;
-varying float vElevM;
 varying float vSkirt;
 
 ${COMMON_DEM_GLSL}
 
 const float EQUATOR_WORLD = 400.3017359; // 2 * PI * 63.71
 
-// --- Fast Procedural Noise ---
+// --- Fast Procedural Noise (only invoked on land / coastal shoreline in Mode 0) ---
 float hash21(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
   p += dot(p, p + 45.32);
@@ -237,21 +244,14 @@ float vnoise(vec2 p) {
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-float fbm3(vec2 p) {
-  float v = 0.0;
-  float amp = 0.5;
-  mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
-  for (int i = 0; i < 3; i++) {
-    v += amp * vnoise(p);
-    p = rot * p * 2.03 + vec2(17.1, 31.7);
-    amp *= 0.5;
-  }
+float fbm2(vec2 p) {
+  float v = 0.65 * vnoise(p);
+  p = mat2(0.80, -0.60, 0.60, 0.80) * p * 2.07 + vec2(17.1, 31.7);
+  v += 0.35 * vnoise(p);
   return v;
 }
 
 // --- Exact Dateline-Seamless Pointy-Top Hex Lattice in Conformal Mercator UV ---
-// Returns hex center (uv), normalized edgeDist [0..1], closest edge normal (edgeN),
-// and symmetric tangent coordinate along that edge (edgeT in [-0.5, 0.5]).
 void evalHexCell(
   vec2 mercUV,
   float sUV,
@@ -285,14 +285,12 @@ void evalHexCell(
   vec2 rel = (mercUV - centerUV) / R;
   vec2 d = abs(rel);
 
-  // Pointy-top hex boundary distance across 3 symmetry axes (boundary at sqrt(3)/2 = 0.8660254)
   float dVert = d.x;
   float dDiagA = abs(rel.x * 0.5 + rel.y * 0.8660254);
   float dDiagB = abs(-rel.x * 0.5 + rel.y * 0.8660254);
   float hexDist = max(dVert, max(dDiagA, dDiagB));
   edgeDist = max(0.0, (0.8660254 - hexDist) / 0.8660254);
 
-  // Identify exact outward unit normal of the closest of the 6 hex edges
   if (dVert >= dDiagA && dVert >= dDiagB) {
     edgeN = vec2(rel.x >= 0.0 ? 1.0 : -1.0, 0.0);
   } else if (dDiagA >= dDiagB) {
@@ -303,7 +301,6 @@ void evalHexCell(
     edgeN = vec2(-0.5, 0.8660254) * sgn;
   }
 
-  // Symmetric tangent coordinate along the closest hex side (each side has length R -> [-0.5, 0.5])
   vec2 edgeTan = vec2(-edgeN.y, edgeN.x);
   edgeT = dot(rel, edgeTan);
 }
@@ -394,13 +391,13 @@ vec3 classifyBiomeColor(
 }
 
 void main() {
-  // Per-pixel bilinear Terrarium DEM height + finite differences
+  // Per-pixel DEM height + central differences (5 hardware R32F fetches vs 20 RGB fetches!)
   float texStep = 1.0 / uDemTexSize;
-  float eC = sampleDemBilinear(uDemTex, vDemUV, uDemTexSize);
-  float eL = sampleDemBilinear(uDemTex, vDemUV + vec2(-texStep, 0.0), uDemTexSize);
-  float eR = sampleDemBilinear(uDemTex, vDemUV + vec2( texStep, 0.0), uDemTexSize);
-  float eU = sampleDemBilinear(uDemTex, vDemUV + vec2(0.0, -texStep), uDemTexSize);
-  float eD = sampleDemBilinear(uDemTex, vDemUV + vec2(0.0,  texStep), uDemTexSize);
+  float eC = sampleDem(uDemTex, vDemUV, uDemTexSize);
+  float eL = sampleDem(uDemTex, vDemUV + vec2(-texStep, 0.0), uDemTexSize);
+  float eR = sampleDem(uDemTex, vDemUV + vec2( texStep, 0.0), uDemTexSize);
+  float eU = sampleDem(uDemTex, vDemUV + vec2(0.0, -texStep), uDemTexSize);
+  float eD = sampleDem(uDemTex, vDemUV + vec2(0.0,  texStep), uDemTexSize);
 
   // Spherical radial normal & local right-handed ENU frame
   vec3 U = normalize(vSphereNormal);
@@ -436,14 +433,12 @@ void main() {
   float curvature = (eC - avgN) / max(pxMeters * 0.075, 14.0);
   float valleyAO = clamp(1.0 + clamp(curvature, -0.38, 0.30) * 0.82, 0.70, 1.14);
 
-  // Sample Earth biome, NASA Blue Marble albedo, and real-world Roads textures
+  // Sample biome once; albedo & roads fetched lazily ONLY when needed
   vec4 biome = texture2D(uBiomeTex, vMercUV);
   float arid = biome.r;
   float veg = biome.g;
   float clim = biome.b;
   float fw = biome.a;
-  vec3 nasaAlbedo = texture2D(uAlbedoTex, vMercUV).rgb;
-  vec3 roadTex = texture2D(uRoadsTex, vMercUV).rgb;
 
   // Sharp zoom-adaptive coastline & slope-gated freshwater mask
   float coastBand = clamp(pxMeters * 0.00075, 1.4, 16.0);
@@ -457,15 +452,6 @@ void main() {
   vec3 V = toCam / max(camDist, 0.0001);
   vec3 L = normalize(uSunDir);
 
-  // Seamless noise coordinates in Mercator space scaled to world-equivalent density
-  vec2 pNoise = vMercUV * 256.0;
-  float detailFade = 1.0 - smoothstep(14.0, 95.0, camDist);
-  float fineFade = 1.0 - smoothstep(1.5, 20.0, camDist);
-
-  float nMacro = fbm3(pNoise * 0.65);
-  float nMid = fbm3(pNoise * 4.2);
-  float nFine = vnoise(pNoise * 26.0);
-
   // Unconditional derivatives before any non-uniform branches
   float fwElev = fwidth(eC);
   float surfaceMask = step(vSkirt, 0.05);
@@ -476,109 +462,120 @@ void main() {
     // =========================================================================
     // MODE 0: AAA GRAND-STRATEGY NATURAL SPHERICAL EARTH
     // =========================================================================
-    vec3 plainsCol = mix(vec3(0.39, 0.58, 0.29), vec3(0.52, 0.66, 0.35), nMacro);
-    vec3 tempForestCol = mix(vec3(0.17, 0.38, 0.21), vec3(0.24, 0.46, 0.26), nMid);
-    vec3 rainforestCol = mix(vec3(0.08, 0.31, 0.16), vec3(0.14, 0.40, 0.20), nMid);
-    vec3 taigaCol = mix(vec3(0.15, 0.30, 0.23), vec3(0.21, 0.36, 0.27), nMacro);
-    vec3 steppeCol = mix(vec3(0.59, 0.60, 0.34), vec3(0.71, 0.64, 0.39), nMacro);
-    vec3 gobiCol = mix(vec3(0.62, 0.51, 0.38), vec3(0.71, 0.59, 0.44), nMid);
-    vec3 tundraCol = mix(vec3(0.47, 0.54, 0.47), vec3(0.58, 0.61, 0.54), nMacro);
-    vec3 iceCol = mix(vec3(0.84, 0.90, 0.95), vec3(0.95, 0.97, 0.99), nMacro);
-
-    float dunePhase = dot(pNoise * 9.5, vec2(0.84, 0.54)) + nMacro * 5.2;
-    float duneRipple = 0.5 + 0.5 * sin(dunePhase + sin(dunePhase * 0.5) * 0.7);
-    float redWarmth = clamp((nasaAlbedo.r - nasaAlbedo.b) * 1.4, 0.0, 1.0);
-    vec3 desertLight = mix(vec3(0.86, 0.74, 0.49), vec3(0.82, 0.58, 0.36), redWarmth * 0.45);
-    vec3 desertShadow = mix(vec3(0.72, 0.56, 0.34), vec3(0.66, 0.42, 0.25), redWarmth * 0.45);
-    vec3 desertCol = mix(desertShadow, desertLight, mix(0.5, duneRipple, 0.48 * detailFade + 0.18));
-
-    float wForest = smoothstep(0.36, 0.52, veg) * (1.0 - smoothstep(0.12, 0.26, arid));
-    float wRainforest = smoothstep(0.66, 0.84, clim) * smoothstep(0.40, 0.55, veg) * (1.0 - smoothstep(0.08, 0.22, arid));
-    float wTaiga = (1.0 - smoothstep(0.16, 0.33, clim)) * smoothstep(0.18, 0.34, veg);
-    float wTundra = (1.0 - smoothstep(0.11, 0.20, clim)) * (1.0 - smoothstep(0.18, 0.32, veg));
-    float wIce = (1.0 - smoothstep(0.055, 0.105, clim)) * (1.0 - smoothstep(0.04, 0.12, veg));
-    float wSteppe = smoothstep(0.28, 0.56, arid) * smoothstep(0.04, 0.18, veg);
-    float wDesert = smoothstep(0.52, 0.70, arid) * (1.0 - smoothstep(0.04, 0.11, veg));
-    float wGobi = wDesert * clamp(smoothstep(1050.0, 1750.0, eC) + (1.0 - smoothstep(0.38, 0.52, clim)) * 0.65, 0.0, 1.0);
-
-    vec3 landCol = plainsCol;
-    landCol = mix(landCol, tempForestCol, wForest);
-    landCol = mix(landCol, rainforestCol, wRainforest);
-    landCol = mix(landCol, taigaCol, wTaiga);
-    landCol = mix(landCol, steppeCol, wSteppe);
-    landCol = mix(landCol, desertCol, wDesert);
-    landCol = mix(landCol, gobiCol, wGobi);
-    landCol = mix(landCol, tundraCol, wTundra);
-    landCol = mix(landCol, iceCol, wIce);
-
-    float canopyTex = (nMid - 0.5) * 0.14 + (nFine - 0.5) * 0.08 * fineFade;
-    landCol *= 1.0 + canopyTex * (0.45 + 0.55 * detailFade);
-
-    vec3 nasaBoost = clamp((nasaAlbedo - 0.5) * 1.15 + 0.5, 0.0, 1.0);
-    landCol = mix(landCol, nasaBoost, 0.28 * (1.0 - wIce * 0.7));
-
-    // Exposed rock cliffs with strata
-    float rockMask = smoothstep(7.2, 19.5, tacticalSlopeDeg);
-    rockMask = max(rockMask, smoothstep(2400.0, 3800.0, eC) * smoothstep(3.5, 11.0, tacticalSlopeDeg) * 0.78);
-    float strata = 0.5 + 0.5 * sin(eC * 0.022 + nMid * 4.5);
-    vec3 rockDark = vec3(0.31, 0.28, 0.26);
-    vec3 rockWarm = vec3(0.49, 0.44, 0.39);
-    vec3 rockCol = mix(rockDark, rockWarm, 0.35 + 0.45 * strata + 0.20 * nFine);
-    rockCol = mix(rockCol, vec3(0.42, 0.44, 0.47), smoothstep(2600.0, 4800.0, eC) * 0.45);
-    landCol = mix(landCol, rockCol, rockMask * (1.0 - wIce * 0.6));
-
-    // Calibrated rain-shadow & climate snowline
-    float plateauRainShadow = smoothstep(0.24, 0.38, arid) * (1.0 - smoothstep(5.5, 14.0, tacticalSlopeDeg)) * 1050.0;
-    float snowLine = 880.0 + clim * 4300.0 + arid * 4200.0 + plateauRainShadow + (nMacro - 0.5) * 300.0;
-    float snowMask = smoothstep(snowLine - 260.0, snowLine + 520.0, eC);
-    snowMask *= 1.0 - smoothstep(28.0, 48.0, tacticalSlopeDeg) * 0.34;
-    snowMask = clamp(max(snowMask, wIce), 0.0, 1.0);
-    vec3 snowCol = vec3(0.93, 0.96, 0.99);
-    landCol = mix(landCol, snowCol, snowMask);
-
-    // Micro-bump normal perturbation in local ENU tangent plane
-    vec3 surfaceN = N;
-    if (detailFade > 0.01) {
-      float eps = 0.03;
-      float d1 = fbm3((pNoise + vec2(eps, 0.0)) * 8.5) - fbm3((pNoise - vec2(eps, 0.0)) * 8.5);
-      float d2 = fbm3((pNoise + vec2(0.0, eps)) * 8.5) - fbm3((pNoise - vec2(0.0, eps)) * 8.5);
-      float bumpAmt = (rockMask * 0.28 + wDesert * 0.14 + (wForest + wRainforest) * 0.12) * detailFade;
-      float duneGrad = cos(dunePhase) * wDesert * (1.0 - rockMask) * 0.16 * detailFade;
-      surfaceN = normalize(N + E * (d1 * bumpAmt + duneGrad * 0.84) - No * (d2 * bumpAmt + duneGrad * 0.54));
-    }
-
-    // Spherical day/terminator + directional terrain hillshading
+    vec2 pNoise = vMercUV * 256.0;
+    float detailFade = 1.0 - smoothstep(14.0, 95.0, camDist);
+    float fineFade = 1.0 - smoothstep(1.5, 20.0, camDist);
     float globeDay = clamp((dot(U, L) + 0.35) / 1.35, 0.16, 1.0);
-    float NdotL = dot(surfaceN, L);
-    float diff = clamp(NdotL, 0.0, 1.0);
-    float wrapDiff = clamp((NdotL + 0.22) / 1.22, 0.0, 1.0);
-    vec3 sunLight = vec3(1.18, 1.11, 0.98) * mix(wrapDiff, diff, 0.55) * 0.94;
-    float skyUp = 0.5 + 0.5 * dot(surfaceN, U);
-    vec3 ambientSky = mix(vec3(0.16, 0.22, 0.32), vec3(0.34, 0.41, 0.50), skyUp) * valleyAO * (0.45 + 0.55 * globeDay);
-    vec3 snowAmbient = mix(vec3(0.30, 0.42, 0.60), vec3(0.50, 0.58, 0.68), skyUp) * (0.45 + 0.55 * globeDay);
-    ambientSky = mix(ambientSky, snowAmbient, snowMask * 0.75);
-
-    vec3 landLin = toLinear(landCol) * (ambientSky + sunLight * (0.72 + 0.28 * valleyAO));
-
     vec3 H = normalize(L + V);
-    float specPow = mix(18.0, 42.0, snowMask);
-    float specStr = mix(0.02, 0.16, snowMask) * (1.0 - wDesert * 0.7);
-    landLin += vec3(1.0, 0.97, 0.92) * pow(max(dot(surfaceN, H), 0.0), specPow) * specStr * diff;
 
-    // Slope-gated flat freshwater lakes & valley rivers
-    if (riverMask > 0.01) {
-      float rw1 = cos(dot(pNoise * 42.0, vec2(0.85, 0.52)) + uTime * 1.2);
-      float rw2 = cos(dot(pNoise * 61.0, vec2(-0.48, 0.88)) - uTime * 1.0);
-      float rAmp = mix(0.005, 0.020, fineFade);
-      vec3 riverN = normalize(U + E * ((rw1 - rw2) * rAmp) + No * ((rw1 + rw2) * rAmp));
-      float rDiff = clamp(dot(riverN, L), 0.0, 1.0);
-      float rSpec = pow(max(dot(riverN, H), 0.0), 48.0) * 0.16;
-      vec3 riverCol = mix(vec3(0.08, 0.31, 0.47), vec3(0.14, 0.44, 0.59), 0.45 + 0.55 * rDiff);
-      vec3 riverLin = toLinear(riverCol) * (0.42 + 0.74 * rDiff) + vec3(0.92, 0.96, 1.0) * rSpec;
-      landLin = mix(landLin, riverLin, riverMask * 0.90);
+    // 1) Land shading — SKIPPED COMPLETELY on open ocean pixels!
+    vec3 landLin = vec3(0.0);
+    if (landMask > 0.001) {
+      vec3 nasaAlbedo = texture2D(uAlbedoTex, vMercUV).rgb;
+      float nMacro = fbm2(pNoise * 0.65);
+      float nMid = vnoise(pNoise * 4.2);
+
+      vec3 plainsCol = mix(vec3(0.39, 0.58, 0.29), vec3(0.52, 0.66, 0.35), nMacro);
+      vec3 tempForestCol = mix(vec3(0.17, 0.38, 0.21), vec3(0.24, 0.46, 0.26), nMid);
+      vec3 rainforestCol = mix(vec3(0.08, 0.31, 0.16), vec3(0.14, 0.40, 0.20), nMid);
+      vec3 taigaCol = mix(vec3(0.15, 0.30, 0.23), vec3(0.21, 0.36, 0.27), nMacro);
+      vec3 steppeCol = mix(vec3(0.59, 0.60, 0.34), vec3(0.71, 0.64, 0.39), nMacro);
+      vec3 gobiCol = mix(vec3(0.62, 0.51, 0.38), vec3(0.71, 0.59, 0.44), nMid);
+      vec3 tundraCol = mix(vec3(0.47, 0.54, 0.47), vec3(0.58, 0.61, 0.54), nMacro);
+      vec3 iceCol = mix(vec3(0.84, 0.90, 0.95), vec3(0.95, 0.97, 0.99), nMacro);
+
+      float dunePhase = dot(pNoise * 9.5, vec2(0.84, 0.54)) + nMacro * 5.2;
+      float duneRipple = 0.5 + 0.5 * sin(dunePhase + sin(dunePhase * 0.5) * 0.7);
+      float redWarmth = clamp((nasaAlbedo.r - nasaAlbedo.b) * 1.4, 0.0, 1.0);
+      vec3 desertLight = mix(vec3(0.86, 0.74, 0.49), vec3(0.82, 0.58, 0.36), redWarmth * 0.45);
+      vec3 desertShadow = mix(vec3(0.72, 0.56, 0.34), vec3(0.66, 0.42, 0.25), redWarmth * 0.45);
+      vec3 desertCol = mix(desertShadow, desertLight, mix(0.5, duneRipple, 0.48 * detailFade + 0.18));
+
+      float wForest = smoothstep(0.36, 0.52, veg) * (1.0 - smoothstep(0.12, 0.26, arid));
+      float wRainforest = smoothstep(0.66, 0.84, clim) * smoothstep(0.40, 0.55, veg) * (1.0 - smoothstep(0.08, 0.22, arid));
+      float wTaiga = (1.0 - smoothstep(0.16, 0.33, clim)) * smoothstep(0.18, 0.34, veg);
+      float wTundra = (1.0 - smoothstep(0.11, 0.20, clim)) * (1.0 - smoothstep(0.18, 0.32, veg));
+      float wIce = (1.0 - smoothstep(0.055, 0.105, clim)) * (1.0 - smoothstep(0.04, 0.12, veg));
+      float wSteppe = smoothstep(0.28, 0.56, arid) * smoothstep(0.04, 0.18, veg);
+      float wDesert = smoothstep(0.52, 0.70, arid) * (1.0 - smoothstep(0.04, 0.11, veg));
+      float wGobi = wDesert * clamp(smoothstep(1050.0, 1750.0, eC) + (1.0 - smoothstep(0.38, 0.52, clim)) * 0.65, 0.0, 1.0);
+
+      vec3 landCol = plainsCol;
+      landCol = mix(landCol, tempForestCol, wForest);
+      landCol = mix(landCol, rainforestCol, wRainforest);
+      landCol = mix(landCol, taigaCol, wTaiga);
+      landCol = mix(landCol, steppeCol, wSteppe);
+      landCol = mix(landCol, desertCol, wDesert);
+      landCol = mix(landCol, gobiCol, wGobi);
+      landCol = mix(landCol, tundraCol, wTundra);
+      landCol = mix(landCol, iceCol, wIce);
+
+      landCol *= 1.0 + (nMid - 0.5) * 0.14 * (0.45 + 0.55 * detailFade);
+
+      vec3 nasaBoost = clamp((nasaAlbedo - 0.5) * 1.15 + 0.5, 0.0, 1.0);
+      landCol = mix(landCol, nasaBoost, 0.28 * (1.0 - wIce * 0.7));
+
+      // Exposed rock cliffs with strata
+      float rockMask = smoothstep(7.2, 19.5, tacticalSlopeDeg);
+      rockMask = max(rockMask, smoothstep(2400.0, 3800.0, eC) * smoothstep(3.5, 11.0, tacticalSlopeDeg) * 0.78);
+      float strata = 0.5 + 0.5 * sin(eC * 0.022 + nMid * 4.5);
+      vec3 rockDark = vec3(0.31, 0.28, 0.26);
+      vec3 rockWarm = vec3(0.49, 0.44, 0.39);
+      vec3 rockCol = mix(rockDark, rockWarm, 0.38 + 0.48 * strata);
+      rockCol = mix(rockCol, vec3(0.42, 0.44, 0.47), smoothstep(2600.0, 4800.0, eC) * 0.45);
+      landCol = mix(landCol, rockCol, rockMask * (1.0 - wIce * 0.6));
+
+      // Calibrated rain-shadow & climate snowline
+      float plateauRainShadow = smoothstep(0.24, 0.38, arid) * (1.0 - smoothstep(5.5, 14.0, tacticalSlopeDeg)) * 1050.0;
+      float snowLine = 880.0 + clim * 4300.0 + arid * 4200.0 + plateauRainShadow + (nMacro - 0.5) * 300.0;
+      float snowMask = smoothstep(snowLine - 260.0, snowLine + 520.0, eC);
+      snowMask *= 1.0 - smoothstep(28.0, 48.0, tacticalSlopeDeg) * 0.34;
+      snowMask = clamp(max(snowMask, wIce), 0.0, 1.0);
+      vec3 snowCol = vec3(0.93, 0.96, 0.99);
+      landCol = mix(landCol, snowCol, snowMask);
+
+      // Fast 2-tap single-octave micro-bump (3 noise taps vs 12; skipped on flat open plains!)
+      vec3 surfaceN = N;
+      float bumpAmt = (rockMask * 0.28 + wDesert * 0.14 + (wForest + wRainforest) * 0.12) * detailFade;
+      if (bumpAmt > 0.015) {
+        vec2 bp = pNoise * 9.5;
+        float h0 = vnoise(bp);
+        float d1 = (vnoise(bp + vec2(0.28, 0.0)) - h0) * 1.4;
+        float d2 = (vnoise(bp + vec2(0.0, 0.28)) - h0) * 1.4;
+        float duneGrad = cos(dunePhase) * wDesert * (1.0 - rockMask) * 0.16 * detailFade;
+        surfaceN = normalize(N + E * (d1 * bumpAmt + duneGrad * 0.84) - No * (d2 * bumpAmt + duneGrad * 0.54));
+      }
+
+      float NdotL = dot(surfaceN, L);
+      float diff = clamp(NdotL, 0.0, 1.0);
+      float wrapDiff = clamp((NdotL + 0.22) / 1.22, 0.0, 1.0);
+      vec3 sunLight = vec3(1.18, 1.11, 0.98) * mix(wrapDiff, diff, 0.55) * 0.94;
+      float skyUp = 0.5 + 0.5 * dot(surfaceN, U);
+      vec3 ambientSky = mix(vec3(0.16, 0.22, 0.32), vec3(0.34, 0.41, 0.50), skyUp) * valleyAO * (0.45 + 0.55 * globeDay);
+      vec3 snowAmbient = mix(vec3(0.30, 0.42, 0.60), vec3(0.50, 0.58, 0.68), skyUp) * (0.45 + 0.55 * globeDay);
+      ambientSky = mix(ambientSky, snowAmbient, snowMask * 0.75);
+
+      landLin = toLinear(landCol) * (ambientSky + sunLight * (0.72 + 0.28 * valleyAO));
+
+      float specPow = mix(18.0, 42.0, snowMask);
+      float specStr = mix(0.02, 0.16, snowMask) * (1.0 - wDesert * 0.7);
+      landLin += vec3(1.0, 0.97, 0.92) * pow(max(dot(surfaceN, H), 0.0), specPow) * specStr * diff;
+
+      // Slope-gated flat freshwater lakes & valley rivers
+      if (riverMask > 0.01) {
+        float rw1 = cos(dot(pNoise * 42.0, vec2(0.85, 0.52)) + uTime * 1.2);
+        float rw2 = cos(dot(pNoise * 61.0, vec2(-0.48, 0.88)) - uTime * 1.0);
+        float rAmp = mix(0.005, 0.020, fineFade);
+        vec3 riverN = normalize(U + E * ((rw1 - rw2) * rAmp) + No * ((rw1 + rw2) * rAmp));
+        float rDiff = clamp(dot(riverN, L), 0.0, 1.0);
+        float rSpec = pow(max(dot(riverN, H), 0.0), 48.0) * 0.16;
+        vec3 riverCol = mix(vec3(0.08, 0.31, 0.47), vec3(0.14, 0.44, 0.59), 0.45 + 0.55 * rDiff);
+        vec3 riverLin = toLinear(riverCol) * (0.42 + 0.74 * rDiff) + vec3(0.92, 0.96, 1.0) * rSpec;
+        landLin = mix(landLin, riverLin, riverMask * 0.90);
+      }
     }
 
-    // Silky Bathymetric Ocean on 3D Sphere (3D seamless wave swells, zero grid moiré)
+    // 2) Silky Bathymetric Ocean — ZERO noise octaves on open sea!
     vec3 waterLin = vec3(0.0);
     if (landMask < 0.999) {
       float depth = max(0.0, -eC);
@@ -613,22 +610,24 @@ void main() {
       waterLin += toLinear(vec3(0.24, 0.46, 0.65)) * fresnel * 0.24 * globeDay;
       waterLin += vec3(1.0, 0.95, 0.88) * (wSpecBroad + wSpecTight);
 
+      // Only evaluate coastal foam noise right along the shoreline band!
       float foamWidth = clamp(coastBand * 0.72, 1.2, 5.0);
       float shoreEdge = exp(-pow(depth / foamWidth, 2.0)) * (1.0 - landMask);
-      float foamOrganic = 0.55 + 0.45 * fbm3(pNoise * 4.5 + vec2(uTime * 0.04, -uTime * 0.03));
-      float foam = shoreEdge * foamOrganic * 0.24 * globeDay;
-      waterLin = mix(waterLin, vec3(0.80, 0.89, 0.93), foam);
+      if (shoreEdge > 0.01) {
+        float foamOrganic = 0.55 + 0.45 * fbm2(pNoise * 4.5 + vec2(uTime * 0.04, -uTime * 0.03));
+        float foam = shoreEdge * foamOrganic * 0.24 * globeDay;
+        waterLin = mix(waterLin, vec3(0.80, 0.89, 0.93), foam);
+      }
     }
 
     vec3 litLin = mix(waterLin, landLin, landMask);
 
-    // Subtle Rayleigh atmospheric limb scatter when viewing curved Earth from mid/orbital altitude
+    // Subtle Rayleigh atmospheric limb scatter from mid/orbital altitude
     float orbitalWeight = smoothstep(14.0, 72.0, uCamAlt);
     float limbFresnel = pow(1.0 - max(dot(U, V), 0.0), 3.4);
     float sunLimb = smoothstep(-0.28, 0.45, dot(U, L));
     litLin += vec3(0.18, 0.46, 0.88) * limbFresnel * sunLimb * (0.48 * orbitalWeight + 0.10);
 
-    // Tone-map to sRGB, then blend tactical valley aerial perspective haze at low altitudes
     vec3 litSRGB = toSRGB(acesToneMap(litLin * 1.08));
     float lowAltHaze = 1.0 - smoothstep(12.0, 48.0, uCamAlt);
     float fogStart = max(uCamAlt * 1.75, 3.2);
@@ -639,7 +638,7 @@ void main() {
 
   } else if (uMapMode < 1.5) {
     // =========================================================================
-    // MODE 1: HIGH-CONTRAST GRAND-STRATEGY BIOME MAP
+    // MODE 1: HIGH-CONTRAST GRAND-STRATEGY BIOME MAP (zero noise!)
     // =========================================================================
     vec3 bioCol = classifyBiomeColor(eC, tacticalSlopeDeg, arid, veg, clim, fw, absSinLat);
     float hill = clamp(dot(N, L), 0.0, 1.0);
@@ -651,7 +650,7 @@ void main() {
 
   } else if (uMapMode < 2.5) {
     // =========================================================================
-    // MODE 2: MILITARY PASSABILITY / 关隘通行 (GPU REAL-TIME)
+    // MODE 2: MILITARY PASSABILITY / 关隘通行 (GPU REAL-TIME, zero noise!)
     // =========================================================================
     vec3 passCol;
     if (landMask < 0.5) {
@@ -699,7 +698,7 @@ void main() {
 
   } else {
     // =========================================================================
-    // MODE 3: HYPSOMETRIC ELEVATION + ADAPTIVE TOPOGRAPHIC CONTOURS
+    // MODE 3: HYPSOMETRIC ELEVATION + ADAPTIVE TOPOGRAPHIC CONTOURS (zero noise!)
     // =========================================================================
     vec3 hypCol = hypsometricColor(eC);
     if (riverMask > 0.35) {
@@ -732,31 +731,21 @@ void main() {
   }
 
   // ===========================================================================
-  // ORBITAL-ONLY RASTER ROAD SHIMMER (regional & close-up use crisp 3D ribbon quads!)
+  // ORBITAL-ONLY RASTER ROAD SHIMMER (guarded: ZERO uRoadsTex fetches on ocean or alt <= 36!)
   // ===========================================================================
-  if (uShowRoads > 0.5) {
-    float rMain = roadTex.r;
-    float rMtnMask = roadTex.b;
-    // Fade raster roads completely out below alt ~36 so regional/canyon views NEVER show
-    // thick raster paint blobs; only keep a crisp tight golden thread at planetary space scale
+  if (uShowRoads > 0.5 && uCamAlt > 36.0 && landMask > 0.01 && surfaceMask > 0.5) {
     float orbitalRasterFade = smoothstep(38.0, 96.0, uCamAlt) * (1.0 - smoothstep(135.0, 200.0, uCamAlt) * 0.30);
-    float maskAll = landMask * surfaceMask * orbitalRasterFade;
-
-    if (maskAll > 0.01) {
+    if (orbitalRasterFade > 0.01) {
+      vec3 roadOrb = texture2D(uRoadsTex, vMercUV).rgb;
       bool isPassMode = (uMapMode > 1.5 && uMapMode < 2.5);
-      float mtnCore = smoothstep(0.66, 0.94, rMain) * smoothstep(0.35, 0.80, rMtnMask);
+      float mtnCore = smoothstep(0.66, 0.94, roadOrb.r) * smoothstep(0.35, 0.80, roadOrb.b);
       vec3 mainRoadCol = isPassMode ? vec3(1.0, 0.94, 0.46) : vec3(0.96, 0.80, 0.38);
-      finalSRGB = mix(finalSRGB, mainRoadCol, mtnCore * maskAll * (isPassMode ? 0.52 : 0.38));
+      finalSRGB = mix(finalSRGB, mainRoadCol, mtnCore * landMask * orbitalRasterFade * (isPassMode ? 0.52 : 0.38));
     }
   }
 
   // ===========================================================================
-  // SMART PASSABILITY-AWARE GPU SDF HEX GRID (uShowHex > 0.5)
-  //   - Plain <-> Plain: light DASHED LINE (虚线 = directly interconnected)
-  //   - Great River barrier: SOLID AZURE LINE (蓝色实线)
-  //   - Mountain/Cliff wall: BOLD SOLID CRIMSON-BRONZE LINE (红铜实线)
-  //     (opened by glowing gold notch for 大路 or amber dash for 小路!)
-  //   - Coastline: SOLID DEEP-TEAL LINE
+  // SMART PASSABILITY-AWARE GPU SDF HEX GRID (tight edgeDist < 0.105 skips ~81% of pixels!)
   // ===========================================================================
   float orbitalHexFade = 1.0 - smoothstep(42.0, 92.0, uCamAlt);
 
@@ -770,25 +759,30 @@ void main() {
     float edgeT;
     evalHexCell(vMercUV, sUV, centerA, edgeDist, edgeN, edgeT);
 
-    // Unconditional derivative before per-pixel border branch
-    float fwEdge = max(fwidth(edgeDist), 0.006);
+    // True 1-pixel step in normalized hex units (unclamped at bottom so 40km hexes stay ~1.8-4px at Z11!)
+    float pxEdge = max(fwidth(edgeDist), 0.00015);
+    float aaEdge = max(pxEdge * 1.35, 0.00025);
     float horizonFade = smoothstep(0.14, 0.38, max(dot(U, V), 0.0));
     float hexFade = surfaceMask
                   * orbitalHexFade
                   * horizonFade
-                  * (1.0 - smoothstep(0.24, 0.55, fwEdge));
+                  * (1.0 - smoothstep(0.24, 0.55, pxEdge));
 
-    if (edgeDist < 0.17 && hexFade > 0.01) {
+    // Screen-pixel-capped line widths & dynamic early-out band (skips >96% of pixels inside a zoomed 40km hex!)
+    float wWall = min(0.032, pxEdge * 2.35);
+    float casingPad = min(0.014, pxEdge * 1.25);
+    float maxEdgeBand = min(0.105, wWall + casingPad + aaEdge * 2.2);
+
+    if (edgeDist < maxEdgeBand && hexFade > 0.01) {
       vec2 centerB = vec2(fract(centerA.x + edgeN.x * sUV), clamp(centerA.y + edgeN.y * sUV, 0.001, 0.999));
       vec2 midAB = vec2(fract(centerA.x + edgeN.x * (0.5 * sUV)), clamp(centerA.y + edgeN.y * (0.5 * sUV), 0.001, 0.999));
       vec2 wrapCenterA = vec2(fract(centerA.x), clamp(centerA.y, 0.001, 0.999));
 
-      // Tile-boundary-free global DEM + biome + roads sampling for exact symmetric hex-edge classification
-      float elevA = sampleDemBilinear(uBaseDemTex, wrapCenterA, 2048.0);
-      float elevB = sampleDemBilinear(uBaseDemTex, centerB, 2048.0);
-      float elevMid = sampleDemBilinear(uBaseDemTex, midAB, 2048.0);
+      // Hardware R32F single-fetch DEM lookups (3 fetches total vs 12 RGB fetches!)
+      float elevA = sampleDem(uBaseDemTex, wrapCenterA, 2048.0);
+      float elevB = sampleDem(uBaseDemTex, centerB, 2048.0);
+      float elevMid = sampleDem(uBaseDemTex, midAB, 2048.0);
       vec4 bioMid = texture2D(uBiomeTex, midAB);
-      vec3 roadMid = texture2D(uRoadsTex, midAB).rgb;
 
       float hexMeters = sUV * 40075016.686 * cosLat;
       float elevDiff = abs(elevA - elevB);
@@ -807,78 +801,78 @@ void main() {
       float fwEdgeVal = max(bioMid.a, fw);
       bool isRiverBarrier = !bothOcean && !isCoast && !isMountainWall && (fwEdgeVal >= 0.46) && (edgeBarrierSlope < 8.5);
 
-      // Symmetric 3-dash pattern along hex side (clean gap at vertices)
-      float dashPhase = fract(abs(edgeT) * 3.0 + 0.25);
+      // Uniform odd-integer adaptive dash count: crisp ~20px dashes at Z11 inside a 40km hex
+      // while always preserving a centered dash at edgeT=0 and clean corner gaps at |edgeT|=0.5!
+      float sideScreenPx = (uHexSpacing / max(uCamAlt, 0.05)) * 620.0;
+      float dashCycles = clamp(sideScreenPx / 20.0, 3.0, 51.0);
+      float plainDashFreq = 2.0 * floor(dashCycles * 0.5) + 1.0;
+      float trailDashFreq = 2.0 * floor(clamp(dashCycles * 1.6, 5.0, 81.0) * 0.5) + 1.0;
+
+      float dashPhase = fract(abs(edgeT) * plainDashFreq + 0.25);
       float plainDash = 1.0 - smoothstep(0.50, 0.62, dashPhase);
-      float trailDash = 1.0 - smoothstep(0.42, 0.56, fract(abs(edgeT) * 5.0 + 0.25));
+      float trailDash = 1.0 - smoothstep(0.42, 0.56, fract(abs(edgeT) * trailDashFreq + 0.25));
 
       vec3 edgeCol = vec3(0.95, 0.91, 0.78);
       float edgeAlpha = 0.44;
-      float edgeWidth = 0.020;
+      float edgeWidth = min(0.020, pxEdge * 1.35);
       float pattern = 1.0;
       float useCasing = 0.0;
 
       if (bothOcean) {
         edgeCol = vec3(0.56, 0.78, 0.92);
         edgeAlpha = 0.18;
-        edgeWidth = 0.016;
+        edgeWidth = min(0.016, pxEdge * 1.15);
         pattern = plainDash;
       } else if (isCoast) {
         edgeCol = vec3(0.20, 0.70, 0.80);
         edgeAlpha = 0.72;
-        edgeWidth = 0.026;
+        edgeWidth = min(0.026, pxEdge * 1.85);
         pattern = 1.0;
         useCasing = 1.0;
       } else if (isMountainWall) {
-        // Require tight center-aligned road crossing at edge midpoint (no wide-halo yellow "Y" vertex stars!)
-        if (uShowRoads > 0.5 && roadMid.r >= 0.56) {
-          // 大路 pass breach: clean subtle antique-gold dashed opening (3D gold ribbon road cuts right through!)
+        vec3 roadMid = uShowRoads > 0.5 ? texture2D(uRoadsTex, midAB).rgb : vec3(0.0);
+        if (roadMid.r >= 0.56) {
           edgeCol = vec3(0.96, 0.82, 0.42);
           edgeAlpha = 0.70;
-          edgeWidth = 0.022;
+          edgeWidth = min(0.022, pxEdge * 1.55);
           pattern = plainDash;
-        } else if (uShowRoads > 0.5 && roadMid.g >= 0.54) {
-          // 小路 flanking trail breach: fine warm-amber short dashes
+        } else if (roadMid.g >= 0.54) {
           edgeCol = vec3(0.92, 0.65, 0.28);
           edgeAlpha = 0.62;
-          edgeWidth = 0.018;
+          edgeWidth = min(0.018, pxEdge * 1.35);
           pattern = trailDash;
         } else {
-          // Impassable mountain/cliff wall: bold solid crimson-bronze barrier with crisp dark casing
           edgeCol = vec3(0.78, 0.24, 0.18);
           edgeAlpha = 0.84;
-          edgeWidth = 0.032;
+          edgeWidth = wWall;
           pattern = 1.0;
           useCasing = 1.0;
         }
       } else if (isRiverBarrier) {
-        // Great river barrier between plain hexes: crisp solid azure-cyan line with subtle dark casing
         edgeCol = vec3(0.24, 0.80, 1.0);
         edgeAlpha = 0.84;
-        edgeWidth = 0.028;
+        edgeWidth = min(0.028, pxEdge * 2.05);
         pattern = 1.0;
         useCasing = 1.0;
       } else {
-        // Open Plain <-> Plain: single crisp DASHED line (no double "railroad track" outer casing!)
-        // Adapts stroke tone smoothly to bright sand vs lush green plains for clean readability
         float bgLum = dot(finalSRGB, vec3(0.299, 0.587, 0.114));
         vec3 darkInk = vec3(0.28, 0.22, 0.14);
         vec3 lightParchment = vec3(0.95, 0.91, 0.76);
         edgeCol = mix(lightParchment, darkInk, smoothstep(0.38, 0.58, bgLum));
         edgeAlpha = uMapMode < 0.5 ? 0.44 : 0.52;
-        edgeWidth = 0.020;
+        edgeWidth = min(0.020, pxEdge * 1.35);
         pattern = plainDash;
       }
 
-      float lineStroke = (1.0 - smoothstep(edgeWidth, edgeWidth + fwEdge * 1.45, edgeDist)) * pattern;
+      float lineStroke = (1.0 - smoothstep(edgeWidth, edgeWidth + aaEdge, edgeDist)) * pattern;
       if (useCasing > 0.5) {
-        float casingStroke = (1.0 - smoothstep(edgeWidth + 0.014, edgeWidth + 0.014 + fwEdge * 2.0, edgeDist)) * pattern;
+        float casingStroke = (1.0 - smoothstep(edgeWidth + casingPad, edgeWidth + casingPad + aaEdge * 1.4, edgeDist)) * pattern;
         finalSRGB = mix(finalSRGB, vec3(0.05, 0.06, 0.09), casingStroke * hexFade * edgeAlpha * 0.50);
       }
       finalSRGB = mix(finalSRGB, edgeCol, lineStroke * hexFade * edgeAlpha);
     }
 
-    // Highlight hovered hex cell
+    // Highlight hovered hex cell (screen-pixel-capped border & gentle deep-zoom tint)
     if (uHasHover > 0.5 && hexFade > 0.01) {
       vec2 hCenter;
       float hEdge;
@@ -887,12 +881,14 @@ void main() {
       evalHexCell(uHoverMercUV, sUV, hCenter, hEdge, hN, hT);
       vec2 dC = vec2(mod(centerA.x - hCenter.x + 0.5, 1.0) - 0.5, centerA.y - hCenter.y);
       if (length(dC) < sUV * 0.25) {
-        float hBorder = 1.0 - smoothstep(0.042, 0.042 + fwEdge * 2.0, edgeDist);
-        finalSRGB = mix(finalSRGB, vec3(0.75, 0.95, 1.0), (0.14 + hBorder * 0.56) * surfaceMask * orbitalHexFade);
+        float hW = min(0.042, pxEdge * 3.0);
+        float hBorder = 1.0 - smoothstep(hW, hW + aaEdge * 1.4, edgeDist);
+        float hFill = mix(0.06, 0.14, smoothstep(0.0015, 0.008, pxEdge));
+        finalSRGB = mix(finalSRGB, vec3(0.75, 0.95, 1.0), (hFill + hBorder * 0.58) * surfaceMask * orbitalHexFade);
       }
     }
 
-    // Highlight selected hex cell
+    // Highlight selected hex cell (screen-pixel-capped border & gentle deep-zoom tint)
     if (uHasSelected > 0.5 && hexFade > 0.01) {
       vec2 sCenter;
       float sEdge;
@@ -902,8 +898,10 @@ void main() {
       vec2 dC = vec2(mod(centerA.x - sCenter.x + 0.5, 1.0) - 0.5, centerA.y - sCenter.y);
       if (length(dC) < sUV * 0.25) {
         float pulse = 0.80 + 0.20 * sin(uTime * 3.2);
-        float sBorder = 1.0 - smoothstep(0.06, 0.06 + fwEdge * 2.2, edgeDist);
-        finalSRGB = mix(finalSRGB, vec3(1.0, 0.82, 0.28), (0.18 + sBorder * 0.74) * pulse * surfaceMask * orbitalHexFade);
+        float sW = min(0.056, pxEdge * 4.0);
+        float sBorder = 1.0 - smoothstep(sW, sW + aaEdge * 1.5, edgeDist);
+        float sFill = mix(0.08, 0.18, smoothstep(0.0015, 0.008, pxEdge));
+        finalSRGB = mix(finalSRGB, vec3(1.0, 0.82, 0.28), (sFill + sBorder * 0.74) * pulse * surfaceMask * orbitalHexFade);
       }
     }
   } else {
@@ -946,6 +944,7 @@ export function createSharedTerrainUniforms(store: TerrainDataStore): SharedTerr
   return {
     uTime: { value: 0 },
     uHeightScale: { value: 0.0001 },
+    uDemIsFloat: { value: store.demIsFloat ? 1 : 0 },
     uMapMode: { value: 0 },
     uShowHex: { value: 1 },
     uShowRoads: { value: 1 },
@@ -975,6 +974,7 @@ export function updateSharedTerrainUniforms(
 ): void {
   shared.uTime.value = timeSec;
   shared.uHeightScale.value = heightScale;
+  shared.uDemIsFloat.value = store.demIsFloat ? 1 : 0;
   shared.uMapMode.value = mapModeToInt(settings.mapMode);
   shared.uShowHex.value = settings.showHex ? 1 : 0;
   shared.uShowRoads.value = settings.showRoads ? 1 : 0;
@@ -1005,9 +1005,9 @@ export function createTileTerrainMaterial(
     depthWrite: true,
     depthTest: true,
     uniforms: {
-      // Shared global uniforms
       uTime: shared.uTime,
       uHeightScale: shared.uHeightScale,
+      uDemIsFloat: shared.uDemIsFloat,
       uMapMode: shared.uMapMode,
       uShowHex: shared.uShowHex,
       uShowRoads: shared.uShowRoads,
@@ -1025,7 +1025,6 @@ export function createTileTerrainMaterial(
       uAlbedoTex: shared.uAlbedoTex,
       uRoadsTex: shared.uRoadsTex,
 
-      // Per-tile independent spherical RTE uniforms
       uTileUvRect: { value: new THREE.Vector4(0, 0, 0.25, 0.25) },
       uTileCenter: { value: new THREE.Vector3(0, 0, GLOBE_RADIUS) },
       uCenterSinCosLon: { value: new THREE.Vector2(0, 1) },

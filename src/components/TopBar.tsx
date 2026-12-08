@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import {
   Compass,
+  Gauge,
   Loader2,
   SlidersHorizontal,
   Sun,
@@ -10,22 +11,26 @@ import {
   X,
 } from 'lucide-react';
 import { THEATER_PRESETS } from '../data/landmarks';
-import type {
-  EngineTelemetry,
-  HexGridScale,
-  TheaterPreset,
-} from '../types/terrain';
+import type { HexGridScale, TheaterPreset } from '../types/terrain';
+
+export type QualityMode = 'balanced' | 'high';
 
 interface TopBarProps {
   activeTheaterId: string | null;
-  telemetry: EngineTelemetry | null;
+  maxTileZoom: number;
+  activeLoads: number;
+  fps: number;
+  visibleTiles: number;
+  cachedTiles: number;
   reliefMultiplier: number;
   sunAzimuth: number;
   hexScale: HexGridScale;
+  qualityMode: QualityMode;
   onSelectTheater: (preset: TheaterPreset) => void;
   onReliefChange: (v: number) => void;
   onSunAzimuthChange: (deg: number) => void;
   onHexScaleChange: (scale: HexGridScale) => void;
+  onQualityModeChange: (mode: QualityMode) => void;
 }
 
 const HEX_SCALE_OPTIONS: { value: HexGridScale; label: string }[] = [
@@ -35,22 +40,33 @@ const HEX_SCALE_OPTIONS: { value: HexGridScale; label: string }[] = [
   { value: 'tactical', label: '关隘' },
 ];
 
+const QUALITY_OPTIONS: { value: QualityMode; label: string }[] = [
+  { value: 'balanced', label: '标准流畅' },
+  { value: 'high', label: '高清画质' },
+];
+
 function azimuthToDirectionZh(deg: number): string {
   const dirs = ['正北', '东北', '正东', '东南', '正南', '西南', '正西', '西北'];
   const idx = Math.round((((deg % 360) + 360) % 360) / 45) % 8;
   return dirs[idx];
 }
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   activeTheaterId,
-  telemetry,
+  maxTileZoom,
+  activeLoads,
+  fps,
+  visibleTiles,
+  cachedTiles,
   reliefMultiplier,
   sunAzimuth,
   hexScale,
+  qualityMode,
   onSelectTheater,
   onReliefChange,
   onSunAzimuthChange,
   onHexScaleChange,
+  onQualityModeChange,
 }: TopBarProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -79,11 +95,7 @@ export function TopBar({
     };
   }, [settingsOpen]);
 
-  const maxZoom = telemetry?.maxTileZoom ?? 3;
-  const activeLoads = telemetry?.activeLoads ?? 0;
-  const fps = telemetry?.fps ?? 60;
-  const visibleTiles = telemetry?.visibleTiles ?? 0;
-  const cachedTiles = telemetry?.cachedTiles ?? 0;
+  const maxZoom = maxTileZoom;
 
   const reliefPct = `${(((reliefMultiplier - 0.5) / 2.0) * 100).toFixed(1)}%`;
   const sunPct = `${((sunAzimuth / 360) * 100).toFixed(1)}%`;
@@ -268,6 +280,37 @@ export function TopBar({
             </div>
           </div>
 
+          {/* Render Quality Mode */}
+          <div className="settings-group">
+            <div className="settings-label-row">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Gauge size={13} style={{ color: 'var(--brass)' }} />
+                渲染质量
+              </span>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {qualityMode === 'balanced' ? '高帧率 · 自适应分辨率' : '高分辨率细节'}
+              </span>
+            </div>
+            <div
+              className="segmented-control two-col"
+              role="radiogroup"
+              aria-label="渲染质量"
+            >
+              {QUALITY_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={qualityMode === opt.value}
+                  className={`segmented-btn${qualityMode === opt.value ? ' active' : ''}`}
+                  onClick={() => onQualityModeChange(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="hud-divider-h" />
 
           {/* Controls Cheat-sheet */}
@@ -314,4 +357,4 @@ export function TopBar({
       )}
     </>
   );
-}
+});

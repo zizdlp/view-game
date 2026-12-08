@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import {
   Globe,
   Layers,
@@ -137,7 +137,7 @@ function formatHexSpacing(km: number | undefined): string {
   return `${Math.round(km * 1000)} m`;
 }
 
-export function BottomDock({
+export const BottomDock = memo(function BottomDock({
   mapMode,
   showHex,
   showRoads,
@@ -354,4 +354,4 @@ export function BottomDock({
       </div>
     </div>
   );
-}
+});

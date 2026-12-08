@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Compass, RotateCcw } from 'lucide-react';
 import { EarthScene } from './engine/EarthScene';
 import { TopBar } from './components/TopBar';
+import type { QualityMode } from './components/TopBar';
 import { BottomDock } from './components/BottomDock';
 import { Minimap } from './components/Minimap';
 import { InspectorPanel } from './components/InspectorPanel';
@@ -32,6 +33,7 @@ export default function App() {
   const [showHex, setShowHex] = useState(true);
   const [showRoads, setShowRoads] = useState(true);
   const [hexScale, setHexScale] = useState<HexGridScale>('auto');
+  const [qualityMode, setQualityMode] = useState<QualityMode>('balanced');
   const [showLandmarks, setShowLandmarks] = useState(true);
   const [showPasses, setShowPasses] = useState(true);
   const [activeTheaterId, setActiveTheaterId] = useState<string | null>('global');
@@ -132,6 +134,10 @@ export default function App() {
   useEffect(() => {
     sceneRef.current?.setHexScale(hexScale);
   }, [hexScale, loaded]);
+
+  useEffect(() => {
+    sceneRef.current?.setQualityMode(qualityMode);
+  }, [qualityMode, loaded]);
 
   useEffect(() => {
     sceneRef.current?.setShowLandmarks(showLandmarks);
@@ -277,6 +283,38 @@ export default function App() {
     sceneRef.current?.selectAtLatLon(pin.lat, pin.lon);
   }, []);
 
+  const handleToggleHex = useCallback(() => {
+    setShowHex((v) => !v);
+  }, []);
+
+  const handleToggleRoads = useCallback(() => {
+    setShowRoads((v) => !v);
+  }, []);
+
+  const handleToggleLandmarks = useCallback(() => {
+    setShowLandmarks((v) => !v);
+  }, []);
+
+  const handleTogglePasses = useCallback(() => {
+    setShowPasses((v) => !v);
+  }, []);
+
+  const handleTogglePitchPreset = useCallback(() => {
+    sceneRef.current?.togglePitchPreset();
+  }, []);
+
+  const handleResetNorth = useCallback(() => {
+    sceneRef.current?.resetNorth();
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    sceneRef.current?.zoomBy(0.72);
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    sceneRef.current?.zoomBy(1.38);
+  }, []);
+
   return (
     <div className="app-shell">
       {/* Full-Bleed 3D Real-Earth WebGL Canvas */}
@@ -297,14 +335,20 @@ export default function App() {
       <div className="hud-layer">
         <TopBar
           activeTheaterId={activeTheaterId}
-          telemetry={telemetry}
+          maxTileZoom={telemetry?.maxTileZoom ?? 3}
+          activeLoads={telemetry?.activeLoads ?? 0}
+          fps={telemetry ? Math.round(telemetry.fps) : 60}
+          visibleTiles={telemetry?.visibleTiles ?? 0}
+          cachedTiles={telemetry?.cachedTiles ?? 0}
           reliefMultiplier={reliefMultiplier}
           sunAzimuth={sunAzimuth}
           hexScale={hexScale}
+          qualityMode={qualityMode}
           onSelectTheater={handleSelectTheater}
           onReliefChange={setReliefMultiplier}
           onSunAzimuthChange={setSunAzimuth}
           onHexScaleChange={setHexScale}
+          onQualityModeChange={setQualityMode}
         />
 
         <Minimap
@@ -324,14 +368,14 @@ export default function App() {
           hoverTerrain={hoverTerrain}
           telemetry={telemetry}
           onMapModeChange={setMapMode}
-          onToggleHex={() => setShowHex((v) => !v)}
-          onToggleRoads={() => setShowRoads((v) => !v)}
-          onToggleLandmarks={() => setShowLandmarks((v) => !v)}
-          onTogglePasses={() => setShowPasses((v) => !v)}
-          onTogglePitchPreset={() => sceneRef.current?.togglePitchPreset()}
-          onResetNorth={() => sceneRef.current?.resetNorth()}
-          onZoomIn={() => sceneRef.current?.zoomBy(0.72)}
-          onZoomOut={() => sceneRef.current?.zoomBy(1.38)}
+          onToggleHex={handleToggleHex}
+          onToggleRoads={handleToggleRoads}
+          onToggleLandmarks={handleToggleLandmarks}
+          onTogglePasses={handleTogglePasses}
+          onTogglePitchPreset={handleTogglePitchPreset}
+          onResetNorth={handleResetNorth}
+          onZoomIn={handleZoomIn}
+          onZoomOut={handleZoomOut}
         />
 
         <InspectorPanel
