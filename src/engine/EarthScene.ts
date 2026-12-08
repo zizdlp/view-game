@@ -75,9 +75,9 @@ const RAYMARCH_REFINE_STEPS = 7;
 // Minimum hex spacing floor (~39–40 km at mid-latitudes) even at deep Z11 zoom (alt = 0.07)
 const MIN_HEX_WORLD = 0.48;
 
-// Adaptive DPR & smart idle throttling
-const DPR_BALANCED_MAX = 1.35;
-const DPR_HIGH_MAX = 1.75;
+// Adaptive DPR & smart idle throttling (full native Retina 2.0x clarity!)
+const DPR_NATIVE_MAX = 2.0;
+const DPR_BALANCED_DROP = 1.5;
 const DPR_DROP_FRAME_MS = 22.0;
 const DPR_RESTORE_DELAY_MS = 180;
 const IDLE_DELAY_MS = 700;
@@ -323,10 +323,10 @@ export class EarthScene {
   private readonly sunLight: THREE.DirectionalLight;
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly bgColor = new THREE.Color(0x040810);
-  private readonly fogCanyonNatural = new THREE.Color(0x6d90ae);
-  private readonly fogRegionalNatural = new THREE.Color(0x1b334d);
+  private readonly fogCanyonNatural = new THREE.Color(0x7ca2c2);
+  private readonly fogRegionalNatural = new THREE.Color(0x1c3652);
   private readonly fogSpace = new THREE.Color(0x040810);
-  private readonly fogLowOverlay = new THREE.Color(0x1f3245);
+  private readonly fogLowOverlay = new THREE.Color(0x1e3246);
 
   // Terrain engine
   private store: TerrainDataStore | null = null;
@@ -335,11 +335,10 @@ export class EarthScene {
   // Render settings & user control state
   private mapMode: MapMode = 'natural';
   private reliefMultiplier = 1.0;
-  private sunAzimuthDeg = 315;
-  private showHex = true;
-  private showRoads = true;
+  private sunAzimuthDeg = 308;
+  private showHex = false;
   private hexScale: HexGridScale = 'auto';
-  private qualityMode: QualityMode = 'balanced';
+  private qualityMode: QualityMode = 'high';
   private showLandmarks = true;
   private showPasses = true;
 
@@ -500,10 +499,10 @@ export class EarthScene {
       1800
     );
 
-    // Omnidirectional + sunlit lighting for 3D fortress gates & golden beacon crystals
-    this.ambientLight = new THREE.AmbientLight(0xe4edf8, 0.72);
-    this.hemiLight = new THREE.HemisphereLight(0xf5f8ff, 0x806f58, 0.95);
-    this.sunLight = new THREE.DirectionalLight(0xfff4df, 1.6);
+    // Painterly warm-sun + cool-sky hemisphere lighting for 3D fortress gates & golden beacon crystals
+    this.ambientLight = new THREE.AmbientLight(0xe6eef9, 0.68);
+    this.hemiLight = new THREE.HemisphereLight(0xf7f9ff, 0x7a7060, 0.95);
+    this.sunLight = new THREE.DirectionalLight(0xfff0d4, 1.75);
     this.scene.add(this.ambientLight);
     this.scene.add(this.hemiLight);
     this.scene.add(this.sunLight);
@@ -570,7 +569,6 @@ export class EarthScene {
     this.renderSettings = {
       mapMode: this.mapMode,
       showHex: this.showHex,
-      showRoads: this.showRoads,
       hexSpacingWorld: this.computeHexSpacingWorld(this.currAlt),
       sunDir: new THREE.Vector3(),
       hoverMercUV: new THREE.Vector2(),
@@ -623,9 +621,9 @@ export class EarthScene {
     if (this.disposed || this.initialized) return;
 
     try {
-      const deviceDpr = window.devicePixelRatio || 1;
+      // Unconditional hardware MSAA + native Retina DPR for razor-sharp silhouettes, peaks & rivers
       this.renderer = new THREE.WebGLRenderer({
-        antialias: deviceDpr < 1.25,
+        antialias: true,
         powerPreference: 'high-performance',
         alpha: false,
         stencil: false,
@@ -757,12 +755,6 @@ export class EarthScene {
   public setShowHex(v: boolean): void {
     this.showHex = v;
     this.renderSettings.showHex = v;
-    this.markActivity();
-  }
-
-  public setShowRoads(v: boolean): void {
-    this.showRoads = v;
-    this.renderSettings.showRoads = v;
     this.markActivity();
   }
 
@@ -929,15 +921,13 @@ export class EarthScene {
 
   private getBasePixelRatio(): number {
     const deviceDpr = Math.max(1, window.devicePixelRatio || 1);
-    return this.qualityMode === 'high'
-      ? Math.min(deviceDpr, DPR_HIGH_MAX)
-      : Math.min(deviceDpr, DPR_BALANCED_MAX);
+    return Math.min(deviceDpr, DPR_NATIVE_MAX);
   }
 
   private getTargetPixelRatio(): number {
     const baseDpr = this.getBasePixelRatio();
     return this.qualityMode === 'balanced' && this.dynamicDprDropped
-      ? Math.min(1.0, baseDpr)
+      ? Math.min(DPR_BALANCED_DROP, baseDpr)
       : baseDpr;
   }
 
@@ -1034,14 +1024,14 @@ export class EarthScene {
       dPitch > 0.03 ||
       dYaw > 0.03;
 
-    // Adaptive balanced DPR: drop to 1.0 only during heavy active motion (>22ms), restore crisply after 180ms settled
+    // Adaptive balanced DPR: crisp native 2.0x, stepping down to 1.5x only during heavy motion (>22ms), restoring after 180ms settled
     if (isActiveCameraMotion) {
       this.lastCameraMotionMs = nowMs;
       if (
         this.qualityMode === 'balanced' &&
         !this.dynamicDprDropped &&
         this.frameTimeMsSmoothed > DPR_DROP_FRAME_MS &&
-        this.getBasePixelRatio() > 1.005
+        this.getBasePixelRatio() > DPR_BALANCED_DROP + 0.005
       ) {
         this.dynamicDprDropped = true;
         this.applyEffectivePixelRatio();
@@ -1325,12 +1315,12 @@ export class EarthScene {
   }
 
   private updateSunDirection(): void {
-    // Compute directional sunlight in target's local ENU frame so every continent is vividly lit
-    // from the chosen cartographic azimuth (default 315° NW) while globe limbs show natural terminator shading.
+    // Compute directional raking sunlight in target's local ENU frame (default 308° NW)
+    // so mountain ridges, valleys & dunes cast dramatic warm highlights & cool sky shadows at every zoom.
     const enu = getENUFrame(this.currLat, this.currLon);
     const azRad = this.sunAzimuthDeg * DEG_TO_RAD;
     const orbitalT = smoothstep(18.0, 120.0, this.currAlt);
-    const elRad = lerp(38.0, 48.0, orbitalT) * DEG_TO_RAD;
+    const elRad = lerp(31.0, 44.0, orbitalT) * DEG_TO_RAD;
     const cosEl = Math.cos(elRad);
     const sinEl = Math.sin(elRad);
     const eastW = Math.sin(azRad) * cosEl;

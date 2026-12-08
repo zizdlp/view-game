@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { EARTH_LANDMARKS } from '../data/landmarks';
-import { BiomeId, PassabilityLevel, RoadTier, TerrainInfo } from '../types/terrain';
+import { BiomeId, PassabilityLevel, TerrainInfo } from '../types/terrain';
 import {
   WORLD_SIZE,
   clamp,
@@ -25,13 +25,6 @@ export interface RiverSegment {
   n: string;
   r: number;
   p: [number, number][];
-}
-
-export interface RoadSegment {
-  /** 1 = continental trunk artery, 2 = mountain trail (小路), 3 = pass main highway (大路/关隘主道) */
-  tier: 1 | 2 | 3;
-  /** Interleaved Mercator [u0, v0, u1, v1, ...] */
-  uvs: Float32Array;
 }
 
 export interface TileUVBounds {
@@ -68,8 +61,6 @@ const MAX_CONCURRENT_LOADS = 8;
 const MAX_QUEUE_SIZE = 48;
 const FAILED_RETRY_MS = 60_000;
 const TILE_PIXEL_SIZE = 256;
-const ROAD_TEX_SIZE = 2048;
-const ROAD_BIN_MAGIC = 0x524f4144; // "ROAD"
 
 interface BiomeMeta {
   nameZh: string;
@@ -172,7 +163,7 @@ function paethPredictor(a: number, b: number, c: number): number {
 
 /**
  * Decode an 8-bit RGB/RGBA non-interlaced PNG directly into UNPREMULTIPLIED RGBA bytes.
- * Avoids HTMLCanvasElement 2D premultiplication which zeros RGB channels wherever A=0
+ * Avoids Canvas 2D premultiplication which zeros RGB channels wherever A=0
  * (critical for earth_biome.png where A=freshwater is 0 across ~98% of land!).
  */
 async function decodePngRgbaUnpremultiplied(
@@ -318,43 +309,6 @@ async function decodePngRgbaUnpremultiplied(
   return { pixels: rgba, width, height };
 }
 
-function parseRoadsBinary(buf: ArrayBuffer): RoadSegment[] {
-  if (buf.byteLength < 8) return [];
-  const view = new DataView(buf);
-  const magic = view.getUint32(0, true);
-  if (magic !== ROAD_BIN_MAGIC) {
-    return [];
-  }
-  const segCount = view.getUint32(4, true);
-  const segments: RoadSegment[] = [];
-  let offset = 8;
-
-  for (let i = 0; i < segCount; i++) {
-    if (offset + 3 > buf.byteLength) break;
-    const rawTier = view.getUint8(offset);
-    const numPts = view.getUint16(offset + 1, true);
-    offset += 3;
-
-    const bytesNeeded = numPts * 4;
-    if (offset + bytesNeeded > buf.byteLength) break;
-
-    if (numPts >= 2) {
-      const uvs = new Float32Array(numPts * 2);
-      for (let j = 0; j < numPts; j++) {
-        uvs[j * 2] = view.getUint16(offset, true) / 65535;
-        uvs[j * 2 + 1] = view.getUint16(offset + 2, true) / 65535;
-        offset += 4;
-      }
-      const tier: 1 | 2 | 3 = rawTier === 3 ? 3 : rawTier === 2 ? 2 : 1;
-      segments.push({ tier, uvs });
-    } else {
-      offset += bytesNeeded;
-    }
-  }
-
-  return segments;
-}
-
 function loadImage(url: string, crossOrigin?: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -386,7 +340,6 @@ function extractImagePixels(
   }
   ctx.clearRect(0, 0, width, height);
   ctx.drawImage(img, 0, 0, width, height);
-  // getImageData() already allocates a fresh owned Uint8ClampedArray — zero redundant copy!
   const imageData = ctx.getImageData(0, 0, width, height);
   return {
     pixels: imageData.data,
@@ -442,14 +395,11 @@ export class TerrainDataStore {
   baseDemTexture: THREE.Texture | null = null;
   biomeTexture: THREE.Texture | null = null;
   albedoTexture: THREE.Texture | null = null;
-  roadsTexture: THREE.Texture | null = null;
   rivers: RiverSegment[] = [];
-  roadSegments: RoadSegment[] = [];
 
   private fallbackDemTexture: THREE.DataTexture;
   private fallbackBiomeTexture: THREE.DataTexture;
   private fallbackAlbedoTexture: THREE.DataTexture;
-  private fallbackRoadsTexture: THREE.DataTexture;
 
   private baseDemElevs: Float32Array | null = null;
   private baseDemWidth = 0;
@@ -458,10 +408,6 @@ export class TerrainDataStore {
   private biomePixels: Uint8ClampedArray | null = null;
   private biomeWidth = 0;
   private biomeHeight = 0;
-
-  private roadsPixels: Uint8ClampedArray | null = null;
-  private roadsWidth = 0;
-  private roadsHeight = 0;
 
   private tileCache = new Map<string, CachedDemTile>();
   private zoomMaps: Array<Map<number, CachedDemTile>> = Array.from(
@@ -488,7 +434,6 @@ export class TerrainDataStore {
     this.fallbackDemTexture = createFallbackDemTexture(this.demIsFloat);
     this.fallbackBiomeTexture = createFallbackColorTexture(0, 76, 128, 0);
     this.fallbackAlbedoTexture = createFallbackColorTexture(28, 68, 96, 255);
-    this.fallbackRoadsTexture = createFallbackColorTexture(0, 0, 0, 255);
   }
 
   getDataRevision(): number {
@@ -514,12 +459,8 @@ export class TerrainDataStore {
     return this.albedoTexture ?? this.fallbackAlbedoTexture;
   }
 
-  getSafeRoadsTexture(): THREE.Texture {
-    return this.roadsTexture ?? this.fallbackRoadsTexture;
-  }
-
   async loadBaseAssets(): Promise<void> {
-    const [demImg, biomeDecoded, albedoImg, riversJson, roadsImg, roadsBin] = await Promise.all([
+    const [demImg, biomeDecoded, albedoImg, riversJson] = await Promise.all([
       loadImage('/data/earth_dem.png'),
       decodePngRgbaUnpremultiplied('/data/earth_biome.png'),
       loadImage('/data/earth_albedo.jpg'),
@@ -527,10 +468,6 @@ export class TerrainDataStore {
         if (!res.ok) throw new Error(`Failed to fetch rivers.json (${res.status})`);
         return (await res.json()) as RiverSegment[];
       }),
-      loadImage('/data/earth_roads.png').catch(() => null),
-      fetch('/data/roads_vec.bin')
-        .then(async (res) => (res.ok ? await res.arrayBuffer() : null))
-        .catch(() => null),
     ]);
 
     if (this.disposed) return;
@@ -579,44 +516,14 @@ export class TerrainDataStore {
     albedoTex.generateMipmaps = true;
     albedoTex.minFilter = THREE.LinearMipmapLinearFilter;
     albedoTex.magFilter = THREE.LinearFilter;
+    albedoTex.anisotropy = 4;
     albedoTex.wrapS = THREE.RepeatWrapping;
     albedoTex.wrapT = THREE.ClampToEdgeWrapping;
     albedoTex.colorSpace = THREE.NoColorSpace;
     albedoTex.needsUpdate = true;
     this.albedoTexture = albedoTex;
 
-    if (roadsImg) {
-      // Downscale to 2048x2048 once and share between CPU & GPU (~16MB VRAM vs ~85MB for 4096+mips)
-      const roadsDecoded = extractImagePixels(
-        roadsImg,
-        undefined,
-        undefined,
-        ROAD_TEX_SIZE,
-        ROAD_TEX_SIZE
-      );
-      this.roadsPixels = roadsDecoded.pixels;
-      this.roadsWidth = roadsDecoded.width;
-      this.roadsHeight = roadsDecoded.height;
-
-      const roadsTex = new THREE.DataTexture(
-        this.roadsPixels,
-        this.roadsWidth,
-        this.roadsHeight,
-        THREE.RGBAFormat
-      );
-      roadsTex.flipY = false;
-      roadsTex.generateMipmaps = false;
-      roadsTex.minFilter = THREE.LinearFilter;
-      roadsTex.magFilter = THREE.LinearFilter;
-      roadsTex.wrapS = THREE.RepeatWrapping;
-      roadsTex.wrapT = THREE.ClampToEdgeWrapping;
-      roadsTex.colorSpace = THREE.NoColorSpace;
-      roadsTex.needsUpdate = true;
-      this.roadsTexture = roadsTex;
-    }
-
     this.rivers = Array.isArray(riversJson) ? riversJson : [];
-    this.roadSegments = roadsBin ? parseRoadsBinary(roadsBin) : [];
     this.dataRevision++;
 
     this.tileCanvas = document.createElement('canvas');
@@ -973,43 +880,6 @@ export class TerrainDataStore {
     };
   }
 
-  sampleRoadChannels(u: number, v: number): { mainRoad: number; smallTrail: number; mtnMask: number } {
-    if (!this.roadsPixels || this.roadsWidth === 0 || this.roadsHeight === 0) {
-      return { mainRoad: 0, smallTrail: 0, mtnMask: 0 };
-    }
-    const uw = wrapUnit(u);
-    const vc = clamp(v, 0.00001, 0.99999);
-    const w = this.roadsWidth;
-    const h = this.roadsHeight;
-    const cx = Math.floor(uw * w) % w;
-    const cy = clamp(Math.floor(vc * h), 0, h - 1);
-    const px = this.roadsPixels;
-
-    let maxR = 0;
-    let maxG = 0;
-    let maxB = 0;
-    for (let dy = -1; dy <= 1; dy++) {
-      const y = clamp(cy + dy, 0, h - 1);
-      for (let dx = -1; dx <= 1; dx++) {
-        const x = (cx + dx + w) % w;
-        const idx = (y * w + x) * 4;
-        const weight = dx === 0 && dy === 0 ? 1.0 : 0.78;
-        const r = px[idx] * weight;
-        const g = px[idx + 1] * weight;
-        const b = px[idx + 2] * weight;
-        if (r > maxR) maxR = r;
-        if (g > maxG) maxG = g;
-        if (b > maxB) maxB = b;
-      }
-    }
-
-    return {
-      mainRoad: maxR / 255,
-      smallTrail: maxG / 255,
-      mtnMask: maxB / 255,
-    };
-  }
-
   sampleTerrainInfo(worldX: number, worldZ: number): TerrainInfo {
     const { lat, lon } = worldXZToLonLat(worldX, worldZ);
     return this.sampleTerrainInfoLatLon(lat, lon);
@@ -1023,7 +893,6 @@ export class TerrainDataStore {
     const elev = centerSample.elev;
     const zoom = centerSample.zoom;
     const { aridity, vegetation, climate, freshwater } = this.sampleBiomeChannels(u, v);
-    const { mainRoad, smallTrail, mtnMask } = this.sampleRoadChannels(u, v);
 
     const worldPx = 256 * (1 << Math.max(3, zoom));
     const stepUV = 1 / worldPx;
@@ -1061,18 +930,8 @@ export class TerrainDataStore {
       lon
     );
 
-    const { roadTier, roadNameZh, roadSpeedBonus } = this.classifyRoad(
-      biomeId,
-      elev,
-      slopeDegrees,
-      mainRoad,
-      smallTrail,
-      mtnMask,
-      nearestPassDistKm
-    );
-
     const { infantryPass, armorPass, navalPassable, moveCost, defenseBonus } =
-      this.computeMilitaryMetrics(biomeId, elev, slopeDegrees, freshwater, roadTier, roadSpeedBonus);
+      this.computeMilitaryMetrics(biomeId, elev, slopeDegrees, freshwater);
 
     const { chokepointGrade, chokepointHint } = this.evaluateChokepoint(
       u,
@@ -1082,7 +941,6 @@ export class TerrainDataStore {
       biomeId,
       freshwater,
       infantryPass,
-      roadTier,
       worldPx,
       nearestPassDistKm,
       nearestPassName
@@ -1105,9 +963,6 @@ export class TerrainDataStore {
       biomeNameZh: meta.nameZh,
       biomeNameEn: meta.nameEn,
       biomeColor: meta.color,
-      roadTier,
-      roadNameZh,
-      roadSpeedBonus,
       infantryPass,
       armorPass,
       navalPassable,
@@ -1121,42 +976,6 @@ export class TerrainDataStore {
     };
   }
 
-  private classifyRoad(
-    biomeId: BiomeId,
-    elev: number,
-    slopeDeg: number,
-    mainRoad: number,
-    smallTrail: number,
-    mtnMask: number,
-    nearestPassDistKm: number
-  ): { roadTier: RoadTier; roadNameZh: string; roadSpeedBonus: number } {
-    if (biomeId === 'deep_ocean' || biomeId === 'shallow_sea') {
-      return { roadTier: 'none', roadNameZh: '无陆路', roadSpeedBonus: 0 };
-    }
-
-    const isRugged =
-      mtnMask >= 0.30 ||
-      slopeDeg >= 4.5 ||
-      elev >= 1350 ||
-      biomeId === 'mountain' ||
-      biomeId === 'hills' ||
-      biomeId === 'alpine_peak';
-
-    if (mainRoad >= 0.25 && (isRugged || nearestPassDistKm < 45)) {
-      return { roadTier: 'pass_road', roadNameZh: '关隘主道', roadSpeedBonus: 45 };
-    }
-    if (mainRoad >= 0.28) {
-      return { roadTier: 'main_road', roadNameZh: '战略大路', roadSpeedBonus: 55 };
-    }
-    if (smallTrail >= 0.24 && (isRugged || mtnMask >= 0.22)) {
-      return { roadTier: 'small_trail', roadNameZh: '山间小路', roadSpeedBonus: 30 };
-    }
-    if (biomeId === 'plains' || biomeId === 'steppe') {
-      return { roadTier: 'none', roadNameZh: '平原直通(无路)', roadSpeedBonus: 0 };
-    }
-    return { roadTier: 'none', roadNameZh: '无道路', roadSpeedBonus: 0 };
-  }
-
   private classifyBiome(
     elev: number,
     slopeDeg: number,
@@ -1166,7 +985,7 @@ export class TerrainDataStore {
     freshwater: number,
     lat: number
   ): BiomeId {
-    if (freshwater >= 0.52 && slopeDeg < 6.5) {
+    if (elev > 0 && freshwater >= 0.68 && slopeDeg < 2.2) {
       return 'river_lake';
     }
     if (elev <= 0) {
@@ -1225,9 +1044,7 @@ export class TerrainDataStore {
     biomeId: BiomeId,
     elev: number,
     slopeDeg: number,
-    freshwater: number,
-    roadTier: RoadTier,
-    roadSpeedBonus: number
+    freshwater: number
   ): {
     infantryPass: PassabilityLevel;
     armorPass: PassabilityLevel;
@@ -1245,42 +1062,13 @@ export class TerrainDataStore {
       };
     }
 
-    const applyRoadMove = (base: number): number => {
-      if (roadSpeedBonus <= 0) return base;
-      return Math.round(Math.max(0.6, base * (1 - roadSpeedBonus / 100)) * 10) / 10;
-    };
-
     if (biomeId === 'river_lake') {
-      const bridged = roadTier === 'main_road' || roadTier === 'pass_road';
       return {
-        infantryPass: bridged ? 'normal' : 'slow',
-        armorPass: bridged ? 'chokepoint' : 'impassable',
+        infantryPass: 'slow',
+        armorPass: 'chokepoint',
         navalPassable: elev < 25,
-        moveCost: bridged ? 1.4 : 2.6,
+        moveCost: 2.4,
         defenseBonus: 35,
-      };
-    }
-
-    if (roadTier === 'pass_road') {
-      return {
-        infantryPass: 'chokepoint',
-        armorPass: slopeDeg >= 24 ? 'slow' : 'chokepoint',
-        navalPassable: false,
-        moveCost: applyRoadMove(2.4),
-        defenseBonus: slopeDeg >= 10 ? 60 : 40,
-      };
-    }
-
-    if (roadTier === 'small_trail') {
-      return {
-        infantryPass: 'chokepoint',
-        armorPass:
-          slopeDeg >= 9.0 || biomeId === 'mountain' || biomeId === 'alpine_peak'
-            ? 'impassable'
-            : 'slow',
-        navalPassable: false,
-        moveCost: applyRoadMove(2.8),
-        defenseBonus: slopeDeg >= 10 ? 55 : 35,
       };
     }
 
@@ -1309,39 +1097,39 @@ export class TerrainDataStore {
         infantryPass: 'normal',
         armorPass: 'slow',
         navalPassable: false,
-        moveCost: applyRoadMove(1.8),
+        moveCost: 1.8,
         defenseBonus: 30,
       };
     }
 
-    const riverBonus = freshwater >= 0.35 && slopeDeg < 7.0 ? 15 : 0;
+    const riverBonus = freshwater >= 0.45 && slopeDeg < 3.5 ? 15 : 0;
 
     switch (biomeId) {
       case 'rainforest':
         return {
           infantryPass: 'slow',
-          armorPass: roadTier === 'main_road' ? 'slow' : 'chokepoint',
+          armorPass: 'chokepoint',
           navalPassable: false,
-          moveCost: applyRoadMove(2.5),
+          moveCost: 2.5,
           defenseBonus: 30 + riverBonus,
         };
       case 'taiga':
       case 'temperate_forest':
         return {
           infantryPass: 'normal',
-          armorPass: roadTier === 'main_road' ? 'normal' : 'slow',
+          armorPass: 'slow',
           navalPassable: false,
-          moveCost: applyRoadMove(1.6),
+          moveCost: 1.6,
           defenseBonus: 25 + riverBonus,
         };
       case 'desert':
       case 'gobi_plateau':
       case 'tundra':
         return {
-          infantryPass: roadTier === 'main_road' ? 'normal' : 'slow',
-          armorPass: roadTier === 'main_road' ? 'normal' : 'slow',
+          infantryPass: 'slow',
+          armorPass: 'slow',
           navalPassable: false,
-          moveCost: applyRoadMove(1.9),
+          moveCost: 1.9,
           defenseBonus: 10 + riverBonus,
         };
       case 'steppe':
@@ -1349,7 +1137,7 @@ export class TerrainDataStore {
           infantryPass: 'fast',
           armorPass: 'fast',
           navalPassable: false,
-          moveCost: applyRoadMove(1.1),
+          moveCost: 1.1,
           defenseBonus: 5 + riverBonus,
         };
       case 'plains':
@@ -1358,7 +1146,7 @@ export class TerrainDataStore {
           infantryPass: 'fast',
           armorPass: 'fast',
           navalPassable: false,
-          moveCost: applyRoadMove(1.0),
+          moveCost: 1.0,
           defenseBonus: riverBonus,
         };
     }
@@ -1372,7 +1160,6 @@ export class TerrainDataStore {
     biomeId: BiomeId,
     freshwater: number,
     infantryPass: PassabilityLevel,
-    roadTier: RoadTier,
     worldPx: number,
     nearestPassDistKm: number,
     nearestPassName: string | null
@@ -1392,7 +1179,7 @@ export class TerrainDataStore {
     if (infantryPass === 'impassable') {
       return {
         chokepointGrade: '-',
-        chokepointHint: '绝壁天险 / 极高雪岭 · 无道路不可直越，天然侧翼屏障',
+        chokepointHint: '绝壁天险 / 极高雪岭 · 大军难以逾越，可作天然侧翼屏障',
       };
     }
 
@@ -1414,38 +1201,25 @@ export class TerrainDataStore {
     );
     const maxPeakFlank = Math.max(eN, eS, eE, eW, eNE, eSW, eNW, eSE) - elev;
     const minNeighborElev = Math.min(eN, eS, eE, eW, eNE, eSW, eNW, eSE);
-    const hasWaterPinch = (minNeighborElev <= 0 || freshwater >= 0.35) && maxPeakFlank >= 260;
+    const hasWaterPinch = (minNeighborElev <= 0 || freshwater >= 0.42) && maxPeakFlank >= 260;
 
     if (
-      (roadTier === 'pass_road' &&
-        (dualFlank >= 160 || maxPeakFlank >= 240 || slopeDeg >= 6.5 || nearestPassDistKm < 60)) ||
       (nearestPassDistKm < 45 && nearestPassName) ||
       dualFlank >= 320 ||
       hasWaterPinch ||
       (slopeDeg >= 10.5 && slopeDeg < 20.5 && maxPeakFlank >= 380)
     ) {
       const tag = nearestPassDistKm < 60 && nearestPassName ? `（${nearestPassName}要冲）` : '';
-      const roadNote =
-        roadTier === 'pass_road'
-          ? '关隘大路穿行于险峰夹道之间，筑城扼守可锁死主力咽喉'
-          : '两翼绝壁夹峙或依山临水，一夫当关万夫莫开';
       return {
         chokepointGrade: 'S',
-        chokepointHint: `S级关隘天险${tag} · ${roadNote}`,
-      };
-    }
-
-    if (roadTier === 'small_trail') {
-      return {
-        chokepointGrade: 'A',
-        chokepointHint: 'A级山间险道小路 · 仅限轻步兵奇袭穿插，重装甲受阻，宜设伏兵哨卡',
+        chokepointHint: `S级关隘天险${tag} · 两翼绝壁夹峙或依山临水，一夫当关万夫莫开`,
       };
     }
 
     if (
       (slopeDeg >= 9.0 && slopeDeg < 21.0) ||
       dualFlank >= 160 ||
-      (freshwater >= 0.48 && maxPeakFlank >= 140)
+      (freshwater >= 0.55 && maxPeakFlank >= 140)
     ) {
       return {
         chokepointGrade: 'A',
@@ -1456,7 +1230,7 @@ export class TerrainDataStore {
     if (slopeDeg >= 4.5 || biomeId === 'hills' || biomeId === 'river_lake') {
       return {
         chokepointGrade: 'B',
-        chokepointHint: 'B级高地/河防 · 具备天然防御加成，大江河谷与丘陵适宜构筑防线',
+        chokepointHint: 'B级高地/河防 · 具备天然防御加成，河谷与丘陵适宜构筑防线',
       };
     }
 
@@ -1469,13 +1243,13 @@ export class TerrainDataStore {
     ) {
       return {
         chokepointGrade: 'C',
-        chokepointHint: 'C级复杂地形 · 拖滞敌军行军与补给，但仍需防备迂回包抄',
+        chokepointHint: 'C级复杂地形 · 拖滞敌军行军与补给，仍需防备迂回包抄',
       };
     }
 
     return {
       chokepointGrade: '-',
-      chokepointHint: '开阔平原直通区 · 相邻六角格虚线互联，利于主力装甲展开会战',
+      chokepointHint: '开阔平原地区 · 利于重装甲与大军展开机动，无天然险阻依托',
     };
   }
 
@@ -1586,20 +1360,15 @@ export class TerrainDataStore {
     this.baseDemTexture?.dispose();
     this.biomeTexture?.dispose();
     this.albedoTexture?.dispose();
-    this.roadsTexture?.dispose();
     this.fallbackDemTexture.dispose();
     this.fallbackBiomeTexture.dispose();
     this.fallbackAlbedoTexture.dispose();
-    this.fallbackRoadsTexture.dispose();
 
     this.baseDemTexture = null;
     this.biomeTexture = null;
     this.albedoTexture = null;
-    this.roadsTexture = null;
     this.baseDemElevs = null;
     this.biomePixels = null;
-    this.roadsPixels = null;
-    this.roadSegments = [];
     this.tileCanvas = null;
     this.tileCtx = null;
   }

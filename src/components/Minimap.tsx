@@ -123,14 +123,6 @@ const PASSABILITY_LEGEND = [
   { color: '#245d8a', label: '海洋与水域' },
 ];
 
-const HEX_ROAD_LEGEND: { lineClass: string; label: string }[] = [
-  { lineClass: 'hex-plain', label: '虚线边 · 平原直接互联' },
-  { lineClass: 'hex-river', label: '蓝色实线边 · 大江大河阻隔' },
-  { lineClass: 'hex-mountain', label: '红铜实线边 · 高山险阻' },
-  { lineClass: 'road-main', label: '金色实线 · 山中大路/关隘官道' },
-  { lineClass: 'road-trail', label: '琥珀虚线 · 山间小路/轻兵险道' },
-];
-
 const BIOME_LEGEND = [
   { color: '#6ba353', label: '平原' },
   { color: '#336e3d', label: '温带林' },
@@ -250,30 +242,17 @@ export const Minimap = memo(function Minimap({
           </div>
 
           {mapMode === 'passability' && (
-            <>
-              <div className="legend-list">
-                {PASSABILITY_LEGEND.map((item) => (
-                  <div key={item.label} className="legend-item">
-                    <span
-                      className="legend-swatch"
-                      style={{ backgroundColor: item.color }}
-                    />
-                    <span>{item.label}</span>
-                  </div>
-                ))}
-              </div>
-              <div className="legend-subsection">
-                <span className="legend-subhead">六角格边线与山道通行</span>
-                <div className="legend-list">
-                  {HEX_ROAD_LEGEND.map((item) => (
-                    <div key={item.label} className="legend-item">
-                      <span className={`legend-line ${item.lineClass}`} />
-                      <span>{item.label}</span>
-                    </div>
-                  ))}
+            <div className="legend-list">
+              {PASSABILITY_LEGEND.map((item) => (
+                <div key={item.label} className="legend-item">
+                  <span
+                    className="legend-swatch"
+                    style={{ backgroundColor: item.color }}
+                  />
+                  <span>{item.label}</span>
                 </div>
-              </div>
-            </>
+              ))}
+            </div>
           )}
 
           {mapMode === 'biome' && (
@@ -310,30 +289,17 @@ export const Minimap = memo(function Minimap({
           )}
 
           {mapMode === 'natural' && (
-            <>
-              <div className="legend-grid">
-                {NATURAL_LEGEND.map((item) => (
-                  <div key={item.label} className="legend-item">
-                    <span
-                      className="legend-swatch"
-                      style={{ backgroundColor: item.color }}
-                    />
-                    <span>{item.label}</span>
-                  </div>
-                ))}
-              </div>
-              <div className="legend-subsection">
-                <span className="legend-subhead">六角格边线与山道图例</span>
-                <div className="legend-list">
-                  {HEX_ROAD_LEGEND.map((item) => (
-                    <div key={item.label} className="legend-item">
-                      <span className={`legend-line ${item.lineClass}`} />
-                      <span>{item.label}</span>
-                    </div>
-                  ))}
+            <div className="legend-grid">
+              {NATURAL_LEGEND.map((item) => (
+                <div key={item.label} className="legend-item">
+                  <span
+                    className="legend-swatch"
+                    style={{ backgroundColor: item.color }}
+                  />
+                  <span>{item.label}</span>
                 </div>
-              </div>
-            </>
+              ))}
+            </div>
           )}
         </section>
       )}

@@ -29,11 +29,10 @@ export default function App() {
 
   const [mapMode, setMapMode] = useState<MapMode>('natural');
   const [reliefMultiplier, setReliefMultiplier] = useState(1.0);
-  const [sunAzimuth, setSunAzimuth] = useState(315);
-  const [showHex, setShowHex] = useState(true);
-  const [showRoads, setShowRoads] = useState(true);
+  const [sunAzimuth, setSunAzimuth] = useState(308);
+  const [showHex, setShowHex] = useState(false);
   const [hexScale, setHexScale] = useState<HexGridScale>('auto');
-  const [qualityMode, setQualityMode] = useState<QualityMode>('balanced');
+  const [qualityMode, setQualityMode] = useState<QualityMode>('high');
   const [showLandmarks, setShowLandmarks] = useState(true);
   const [showPasses, setShowPasses] = useState(true);
   const [activeTheaterId, setActiveTheaterId] = useState<string | null>('global');
@@ -128,10 +127,6 @@ export default function App() {
   }, [showHex, loaded]);
 
   useEffect(() => {
-    sceneRef.current?.setShowRoads(showRoads);
-  }, [showRoads, loaded]);
-
-  useEffect(() => {
     sceneRef.current?.setHexScale(hexScale);
   }, [hexScale, loaded]);
 
@@ -182,10 +177,6 @@ export default function App() {
         case 'h':
         case 'H':
           setShowHex((v) => !v);
-          break;
-        case 'l':
-        case 'L':
-          setShowRoads((v) => !v);
           break;
         case 'v':
         case 'V':
@@ -287,10 +278,6 @@ export default function App() {
     setShowHex((v) => !v);
   }, []);
 
-  const handleToggleRoads = useCallback(() => {
-    setShowRoads((v) => !v);
-  }, []);
-
   const handleToggleLandmarks = useCallback(() => {
     setShowLandmarks((v) => !v);
   }, []);
@@ -362,14 +349,12 @@ export default function App() {
         <BottomDock
           mapMode={mapMode}
           showHex={showHex}
-          showRoads={showRoads}
           showLandmarks={showLandmarks}
           showPasses={showPasses}
           hoverTerrain={hoverTerrain}
           telemetry={telemetry}
           onMapModeChange={setMapMode}
           onToggleHex={handleToggleHex}
-          onToggleRoads={handleToggleRoads}
           onToggleLandmarks={handleToggleLandmarks}
           onTogglePasses={handleTogglePasses}
           onTogglePitchPreset={handleTogglePitchPreset}
@@ -399,7 +384,7 @@ export default function App() {
         </div>
         <div className="loading-title">山河纪</div>
         <div className="loading-sub">
-          TERRA STRATEGIA · 正在加载真实地球 3D 球体、高程与全球路网…
+          TERRA STRATEGIA · 正在加载真实地球 3D 高程与精致地貌…
         </div>
       </div>
 

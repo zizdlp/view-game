@@ -21,8 +21,6 @@ export type BiomeId =
 
 export type PassabilityLevel = 'fast' | 'normal' | 'slow' | 'chokepoint' | 'impassable';
 
-export type RoadTier = 'none' | 'main_road' | 'small_trail' | 'pass_road';
-
 export interface TerrainInfo {
   lat: number;
   lon: number;
@@ -38,9 +36,6 @@ export interface TerrainInfo {
   biomeNameZh: string;
   biomeNameEn: string;
   biomeColor: string;
-  roadTier: RoadTier;
-  roadNameZh: string;
-  roadSpeedBonus: number;
   infantryPass: PassabilityLevel;
   armorPass: PassabilityLevel;
   navalPassable: boolean;

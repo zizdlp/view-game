@@ -110,7 +110,7 @@ export const TopBar = memo(function TopBar({
           </div>
           <div className="brand-text">
             <span className="brand-title">山河纪</span>
-            <span className="brand-subtitle">3D 地球球体 · 路网与关隘</span>
+            <span className="brand-subtitle">真实地球 3D 战略沙盘</span>
           </div>
         </div>
 
@@ -230,11 +230,11 @@ export const TopBar = memo(function TopBar({
               </span>
               <span className="settings-value-badge mono">
                 {Math.round(sunAzimuth)}° {azimuthToDirectionZh(sunAzimuth)}
-                {Math.round(sunAzimuth) !== 315 && (
+                {Math.round(sunAzimuth) !== 308 && (
                   <button
                     type="button"
                     className="settings-reset-link"
-                    onClick={() => onSunAzimuthChange(315)}
+                    onClick={() => onSunAzimuthChange(308)}
                   >
                     重置
                   </button>
@@ -246,7 +246,7 @@ export const TopBar = memo(function TopBar({
               className="brass-slider"
               min={0}
               max={360}
-              step={5}
+              step={4}
               value={sunAzimuth}
               style={{ '--slider-pct': sunPct } as CSSProperties}
               onChange={(e) => onSunAzimuthChange(parseFloat(e.target.value))}
@@ -288,7 +288,7 @@ export const TopBar = memo(function TopBar({
                 渲染质量
               </span>
               <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                {qualityMode === 'balanced' ? '高帧率 · 自适应分辨率' : '高分辨率细节'}
+                {qualityMode === 'high' ? '原生高清 · 抗锯齿细节' : '流畅优先 · 动态分辨率'}
               </span>
             </div>
             <div
@@ -340,8 +340,8 @@ export const TopBar = memo(function TopBar({
                 <span>切换视图</span>
               </div>
               <div className="cheat-item">
-                <span className="cheat-kbd">H / L</span>
-                <span>六角格 / 路网</span>
+                <span className="cheat-kbd">H</span>
+                <span>切换六角格</span>
               </div>
               <div className="cheat-item">
                 <span className="cheat-kbd">V / R</span>
