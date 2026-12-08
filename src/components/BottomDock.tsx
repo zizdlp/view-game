@@ -5,6 +5,7 @@ import {
   ShieldAlert,
   Mountain,
   Hexagon,
+  Route,
   Tag,
   Landmark,
   Box,
@@ -22,12 +23,14 @@ import type {
 interface BottomDockProps {
   mapMode: MapMode;
   showHex: boolean;
+  showRoads: boolean;
   showLandmarks: boolean;
   showPasses: boolean;
   hoverTerrain: TerrainInfo | null;
   telemetry: EngineTelemetry | null;
   onMapModeChange: (mode: MapMode) => void;
   onToggleHex: () => void;
+  onToggleRoads: () => void;
   onToggleLandmarks: () => void;
   onTogglePasses: () => void;
   onTogglePitchPreset: () => void;
@@ -137,12 +140,14 @@ function formatHexSpacing(km: number | undefined): string {
 export function BottomDock({
   mapMode,
   showHex,
+  showRoads,
   showLandmarks,
   showPasses,
   hoverTerrain,
   telemetry,
   onMapModeChange,
   onToggleHex,
+  onToggleRoads,
   onToggleLandmarks,
   onTogglePasses,
   onTogglePitchPreset,
@@ -170,6 +175,15 @@ export function BottomDock({
                 style={{ backgroundColor: hoverTerrain.biomeColor }}
               />
               <span className="telemetry-biome">{hoverTerrain.biomeNameZh}</span>
+              {hoverTerrain.roadTier !== 'none' && (
+                <span
+                  className={`telemetry-road-pill ${hoverTerrain.roadTier}`}
+                  title={`行军加速 +${hoverTerrain.roadSpeedBonus}%`}
+                >
+                  <Route size={10} />
+                  {hoverTerrain.roadNameZh}
+                </span>
+              )}
               <span
                 className={`telemetry-metric mono ${
                   hoverTerrain.elevationMeters >= 0 ? 'elev-land' : 'elev-sea'
@@ -254,6 +268,17 @@ export function BottomDock({
           >
             <Hexagon size={14} />
             <span>六角格</span>
+          </button>
+
+          <button
+            type="button"
+            className={`dock-tool-btn roads-btn${showRoads ? ' active' : ''}`}
+            title="显示/隐藏山中大路、山间小路与关隘通道 (快捷键 L)"
+            aria-pressed={showRoads}
+            onClick={onToggleRoads}
+          >
+            <Route size={14} />
+            <span>路网</span>
           </button>
 
           <button

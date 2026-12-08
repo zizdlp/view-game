@@ -4,6 +4,9 @@ import {
   Mountain,
   TrendingUp,
   Shield,
+  Route,
+  Zap,
+  AlertTriangle,
   Wheat,
   Hammer,
   Gem,
@@ -17,6 +20,7 @@ import { formatLonLat } from '../engine/geo';
 import type {
   PassabilityLevel,
   ReconPin,
+  RoadTier,
   TerrainInfo,
 } from '../types/terrain';
 
@@ -44,6 +48,46 @@ const GRADE_TITLES: Record<TerrainInfo['chokepointGrade'], string> = {
   C: '复杂地形 · 迟滞防线',
   '-': '开阔通道 / 天然屏障',
 };
+
+const ROAD_FALLBACK_LABELS: Record<RoadTier, string> = {
+  pass_road: '关隘主道',
+  main_road: '战略大路',
+  small_trail: '山间小路',
+  none: '平原直通(无路)',
+};
+
+function getRoadDisplayName(terrain: TerrainInfo): string {
+  if (terrain.roadTier === 'none') {
+    if (terrain.infantryPass === 'fast' && terrain.armorPass === 'fast') {
+      return '平原直通 (无路)';
+    }
+    return terrain.roadNameZh || '无道路';
+  }
+  return terrain.roadNameZh || ROAD_FALLBACK_LABELS[terrain.roadTier];
+}
+
+function getRoadTacticalNote(terrain: TerrainInfo): string {
+  switch (terrain.roadTier) {
+    case 'pass_road':
+      return '关隘主道贯通险峻群山 · 大军与重装甲可沿官道通行，扼守此处即可封锁整条山脉孔道。';
+    case 'main_road':
+      return '战略大路贯通 · 适合主力军团高速机动与后勤补给线铺设。';
+    case 'small_trail':
+      return '山间小路 / 险道 · 仅限轻装步兵奇袭穿插，重装甲部队难以展开。';
+    case 'none':
+    default:
+      if (terrain.navalPassable) {
+        return '开阔水域航道 · 舰队自由通航，无陆上道路。';
+      }
+      if (terrain.infantryPass === 'fast' && terrain.armorPass === 'fast') {
+        return '平原开阔无阻 · 六角格虚线边直接互联，各兵种可自由展开推进。';
+      }
+      if (terrain.infantryPass === 'impassable') {
+        return '绝壁雪岭无路可通 · 形成红铜实线天然屏障，仅能绕行关隘大路或险峻小路。';
+      }
+      return '野外无建制道路 · 部队行军与补给受实际地形坡度制约。';
+  }
+}
 
 function formatElevation(meters: number): string {
   const rounded = Math.round(meters);
@@ -131,6 +175,12 @@ export function InspectorPanel({
       : `grade-${terrain.chokepointGrade}`;
 
   const defSign = terrain.defenseBonus > 0 ? '+' : '';
+  const isPassRoadChokepoint =
+    terrain.roadTier === 'pass_road' ||
+    (terrain.roadTier !== 'none' && terrain.chokepointGrade === 'S');
+  const isTrailFlank =
+    terrain.roadTier === 'small_trail' &&
+    (terrain.chokepointGrade === 'S' || terrain.chokepointGrade === 'A');
 
   return (
     <aside
@@ -200,6 +250,58 @@ export function InspectorPanel({
             </span>
           </div>
         </div>
+
+        {/* Road Traffic & Mountain Pass Situation */}
+        <section className="inspector-section">
+          <div className="section-heading">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <Route size={12} />
+              道路交通与关隘态势
+            </span>
+          </div>
+
+          <div
+            className={`road-status-card${
+              isPassRoadChokepoint ? ' pass-highlight' : ''
+            }`}
+          >
+            <div className="road-status-row">
+              <span className={`road-badge ${terrain.roadTier}`}>
+                <Route size={11} />
+                {getRoadDisplayName(terrain)}
+              </span>
+
+              {terrain.roadSpeedBonus > 0 && (
+                <span className="road-speed-pill mono">
+                  <Zap size={10} />
+                  行军加速 +{Math.round(terrain.roadSpeedBonus)}%
+                </span>
+              )}
+            </div>
+
+            <p className="road-tactical-note">{getRoadTacticalNote(terrain)}</p>
+
+            {isPassRoadChokepoint && (
+              <div className="road-chokepoint-callout">
+                <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>
+                  {terrain.chokepointGrade === 'S'
+                    ? 'S 级天险关隘：真实道路穿行两侧陡峭山壁，筑关设防即可一夫当关锁死全线！'
+                    : '山地关隘主道：天然山脉与道路交汇咽喉，全军必经之战略要冲。'}
+                </span>
+              </div>
+            )}
+
+            {!isPassRoadChokepoint && isTrailFlank && (
+              <div className="road-chokepoint-callout">
+                <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>
+                  轻兵偷渡险道：虽非大军官道，但轻装步兵可借此奇袭包抄，需派兵警戒！
+                </span>
+              </div>
+            )}
+          </div>
+        </section>
 
         {/* Military Passability & Defense */}
         <section className="inspector-section">

@@ -536,7 +536,7 @@ button {
   flex-direction: column;
   align-items: center;
   gap: 7px;
-  max-width: calc(100vw - 480px);
+  max-width: calc(100vw - 440px);
 }
 
 .telemetry-strip {
@@ -594,6 +594,33 @@ button {
 .telemetry-coords {
   color: var(--text-muted);
   font-size: 11px;
+}
+
+.telemetry-road-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid rgba(235, 169, 68, 0.38);
+  background: rgba(235, 169, 68, 0.14);
+  color: #f6cd7a;
+}
+
+.telemetry-road-pill.pass_road {
+  border-color: rgba(250, 198, 86, 0.78);
+  background: rgba(235, 154, 42, 0.26);
+  color: #ffe29e;
+  box-shadow: 0 0 8px rgba(235, 169, 68, 0.3);
+}
+
+.telemetry-road-pill.small_trail {
+  border-style: dashed;
+  border-color: rgba(235, 169, 68, 0.68);
+  background: rgba(212, 146, 52, 0.14);
+  color: #f2c37c;
 }
 
 .scale-bar-group {
@@ -665,11 +692,11 @@ button {
 .mode-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: 34px;
-  padding: 0 11px;
+  padding: 0 10px;
   border-radius: 8px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary);
   border: 1px solid transparent;
@@ -715,10 +742,10 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   height: 32px;
-  min-width: 32px;
-  padding: 0 8px;
+  min-width: 30px;
+  padding: 0 7px;
   border-radius: 7px;
   font-size: 11.5px;
   color: var(--text-secondary);
@@ -738,6 +765,13 @@ button {
   background: rgba(212, 175, 106, 0.18);
   border-color: var(--border-brass-strong);
   box-shadow: 0 0 12px rgba(212, 175, 106, 0.2);
+}
+
+.dock-tool-btn.roads-btn.active {
+  color: #ffe299;
+  background: linear-gradient(180deg, rgba(235, 169, 68, 0.28) 0%, rgba(186, 122, 34, 0.16) 100%);
+  border-color: rgba(246, 198, 102, 0.72);
+  box-shadow: 0 0 14px rgba(235, 169, 68, 0.28), inset 0 1px 0 rgba(255, 240, 196, 0.22);
 }
 
 .dock-tool-btn.compact-icon {
@@ -810,6 +844,56 @@ button {
   border-radius: 2px;
   flex-shrink: 0;
   border: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+.legend-line {
+  width: 18px;
+  height: 0;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.legend-line.hex-plain {
+  border-top: 2px dashed rgba(236, 232, 220, 0.85);
+}
+
+.legend-line.hex-river {
+  height: 2.5px;
+  border-radius: 99px;
+  background: #42b8ec;
+  box-shadow: 0 0 5px rgba(66, 184, 236, 0.55);
+}
+
+.legend-line.hex-mountain {
+  height: 2.5px;
+  border-radius: 99px;
+  background: #cf5242;
+  box-shadow: 0 0 4px rgba(207, 82, 66, 0.45);
+}
+
+.legend-line.road-main {
+  height: 3px;
+  border-radius: 99px;
+  background: #f5cc66;
+  box-shadow: 0 0 7px rgba(245, 204, 102, 0.8);
+}
+
+.legend-line.road-trail {
+  border-top: 2px dashed #eb9f3c;
+}
+
+.legend-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(212, 175, 106, 0.16);
+}
+
+.legend-subhead {
+  font-size: 10px;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
 }
 
 .legend-gradient-bar {
@@ -1331,6 +1415,99 @@ button {
   font-size: 11.5px;
   color: var(--text-secondary);
   line-height: 1.45;
+}
+
+/* Road Traffic & Chokepoint Status Card */
+.road-status-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgba(9, 14, 21, 0.68);
+  border: 1px solid rgba(212, 175, 106, 0.22);
+}
+
+.road-status-card.pass-highlight {
+  background: linear-gradient(135deg, rgba(235, 165, 52, 0.16) 0%, rgba(16, 20, 28, 0.84) 100%);
+  border-color: rgba(246, 198, 102, 0.54);
+  box-shadow: inset 0 0 14px rgba(235, 169, 68, 0.08);
+}
+
+.road-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.road-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.road-badge.pass_road {
+  color: #ffe5a3;
+  background: linear-gradient(180deg, rgba(238, 162, 46, 0.34), rgba(176, 104, 20, 0.22));
+  border-color: rgba(250, 206, 106, 0.78);
+  box-shadow: 0 0 10px rgba(238, 166, 52, 0.28);
+}
+
+.road-badge.main_road {
+  color: #fff2cf;
+  background: rgba(212, 175, 106, 0.22);
+  border-color: rgba(235, 198, 126, 0.62);
+}
+
+.road-badge.small_trail {
+  color: #f6ca82;
+  background: rgba(214, 148, 56, 0.16);
+  border-style: dashed;
+  border-color: rgba(238, 174, 72, 0.66);
+}
+
+.road-tactical-note {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.road-badge.none {
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.road-speed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #7df2bd;
+  background: rgba(62, 201, 140, 0.14);
+  border: 1px solid rgba(62, 201, 140, 0.34);
+}
+
+.road-chokepoint-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(235, 169, 68, 0.14);
+  border: 1px solid rgba(246, 198, 102, 0.42);
+  font-size: 11px;
+  color: #fae1a4;
+  line-height: 1.4;
 }
 
 /* Yield Bars */

@@ -98,7 +98,7 @@ export function TopBar({
           </div>
           <div className="brand-text">
             <span className="brand-title">山河纪</span>
-            <span className="brand-subtitle">真实地球地貌 · Phase I</span>
+            <span className="brand-subtitle">3D 地球球体 · 路网与关隘</span>
           </div>
         </div>
 
@@ -278,15 +278,15 @@ export function TopBar({
             <div className="controls-cheatsheet">
               <div className="cheat-item">
                 <span className="cheat-kbd">左键拖拽</span>
-                <span>平移地图</span>
+                <span>旋转地球</span>
+              </div>
+              <div className="cheat-item">
+                <span className="cheat-kbd">滚轮缩放</span>
+                <span>渐变为平面战场</span>
               </div>
               <div className="cheat-item">
                 <span className="cheat-kbd">右键/Shift</span>
-                <span>旋转与俯仰</span>
-              </div>
-              <div className="cheat-item">
-                <span className="cheat-kbd">滚轮</span>
-                <span>缩放到指针</span>
+                <span>俯仰与航向</span>
               </div>
               <div className="cheat-item">
                 <span className="cheat-kbd">WASD</span>
@@ -297,12 +297,12 @@ export function TopBar({
                 <span>切换视图</span>
               </div>
               <div className="cheat-item">
-                <span className="cheat-kbd">H / V</span>
-                <span>六角格 / 俯仰</span>
+                <span className="cheat-kbd">H / L</span>
+                <span>六角格 / 路网</span>
               </div>
               <div className="cheat-item">
-                <span className="cheat-kbd">R</span>
-                <span>视角指北</span>
+                <span className="cheat-kbd">V / R</span>
+                <span>俯仰 / 指北</span>
               </div>
               <div className="cheat-item">
                 <span className="cheat-kbd">左键点击</span>

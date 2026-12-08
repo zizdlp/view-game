@@ -7,6 +7,23 @@ export const MAX_MERCATOR_LAT = 85.05112878;
 export const PLAYABLE_V_MIN = 0.085;
 export const PLAYABLE_V_MAX = 0.865;
 
+// Locked 3D Spherical Globe constants (1 world unit = 100 km)
+export const GLOBE_RADIUS = 63.71;
+export const EARTH_RADIUS_M = 6371008.8;
+export const METERS_PER_WORLD_UNIT = 100000;
+
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface ENUFrame {
+  east: Vec3;
+  north: Vec3;
+  up: Vec3;
+}
+
 export function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
@@ -119,4 +136,98 @@ export function formatLonLat(lat: number, lon: number): string {
   const ns = lat >= 0 ? 'N' : 'S';
   const ew = lon >= 0 ? 'E' : 'W';
   return `${Math.abs(lat).toFixed(2)}°${ns}, ${Math.abs(lon).toFixed(2)}°${ew}`;
+}
+
+// ============================================================================
+// 3D SPHERICAL GLOBE MATH (Right-Handed Y-Up, 1 world unit = 100 km)
+// +Y = North Pole (lat +90°)
+// +Z = Prime Meridian Equator (lat 0°, lon 0°)
+// +X = 90°E Equator (lat 0°, lon +90°)
+// ============================================================================
+
+export function sphereNormal(latDeg: number, lonDeg: number): Vec3 {
+  const latRad = (latDeg * Math.PI) / 180;
+  const lonRad = (lonDeg * Math.PI) / 180;
+  const cosLat = Math.cos(latRad);
+  return {
+    x: cosLat * Math.sin(lonRad),
+    y: Math.sin(latRad),
+    z: cosLat * Math.cos(lonRad),
+  };
+}
+
+export function lonLatToSpherePos(
+  lonDeg: number,
+  latDeg: number,
+  radius: number = GLOBE_RADIUS,
+): Vec3 {
+  const n = sphereNormal(latDeg, lonDeg);
+  return {
+    x: n.x * radius,
+    y: n.y * radius,
+    z: n.z * radius,
+  };
+}
+
+export function mercatorUVToSpherePos(
+  u: number,
+  v: number,
+  radius: number = GLOBE_RADIUS,
+): Vec3 {
+  const { lon, lat } = mercatorUVToLonLat(u, v);
+  return lonLatToSpherePos(lon, lat, radius);
+}
+
+export function spherePosToLonLat(
+  x: number,
+  y: number,
+  z: number,
+): { lon: number; lat: number; radius: number } {
+  const radius = Math.hypot(x, y, z);
+  if (radius <= 1e-12) {
+    return { lon: 0, lat: 0, radius: 0 };
+  }
+  const lat = (Math.asin(clamp(y / radius, -1, 1)) * 180) / Math.PI;
+  const lon = (Math.atan2(x, z) * 180) / Math.PI;
+  return { lon, lat, radius };
+}
+
+/**
+ * Right-handed orthonormal local East-North-Up (ENU) tangent basis at (latDeg, lonDeg),
+ * satisfying east x north = up.
+ */
+export function getENUFrame(latDeg: number, lonDeg: number): ENUFrame {
+  const latRad = (latDeg * Math.PI) / 180;
+  const lonRad = (lonDeg * Math.PI) / 180;
+  const sinLat = Math.sin(latRad);
+  const cosLat = Math.cos(latRad);
+  const sinLon = Math.sin(lonRad);
+  const cosLon = Math.cos(lonRad);
+  return {
+    east: { x: cosLon, y: 0, z: -sinLon },
+    north: { x: -sinLat * sinLon, y: cosLat, z: -sinLat * cosLon },
+    up: { x: cosLat * sinLon, y: sinLat, z: cosLat * cosLon },
+  };
+}
+
+/**
+ * Adaptive radial vertical exaggeration on the GLOBE_RADIUS = 63.71 sphere (1 unit = 100 km).
+ * Returns world units per meter of elevation:
+ *   radialDisplacement = max(elevationMeters, 0) * computeSphereHeightScale(alt, relief)
+ */
+export function computeSphereHeightScale(
+  cameraAltitude: number,
+  userReliefMultiplier: number,
+): number {
+  const minAlt = 0.08;
+  const maxAlt = 190.0;
+  const logMin = Math.log2(minAlt);
+  const logMax = Math.log2(maxAlt);
+  const t = clamp(
+    (Math.log2(Math.max(cameraAltitude, minAlt)) - logMin) / (logMax - logMin),
+    0,
+    1,
+  );
+  const exaggeration = lerp(1.5, 22.0, Math.pow(t, 2.35));
+  return (exaggeration * userReliefMultiplier) / METERS_PER_WORLD_UNIT;
 }

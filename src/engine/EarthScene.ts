@@ -10,19 +10,18 @@ import type {
 } from '../types/terrain';
 import {
   clamp,
-  EARTH_CIRCUMFERENCE_M,
+  computeSphereHeightScale,
   elevationToWorldY,
-  HALF_WORLD,
+  getENUFrame,
+  GLOBE_RADIUS,
   lerp,
-  lonLatToWorldXZ,
-  metersPerWorldUnitAtLat,
+  lonLatToMercatorUV,
+  METERS_PER_WORLD_UNIT,
   PLAYABLE_V_MAX,
   PLAYABLE_V_MIN,
-  WORLD_SIZE,
-  worldXZToLonLat,
-  worldXZToMercatorUV,
+  sphereNormal,
+  spherePosToLonLat,
   wrapUnit,
-  wrapWorldX,
 } from './geo';
 import { QuadtreeTerrain } from './QuadtreeTerrain';
 import { TerrainDataStore } from './TerrainDataStore';
@@ -45,20 +44,32 @@ export interface EarthSceneCallbacks {
   onProjectLabels?: (landmarks: ProjectedLabel[], pins: ProjectedLabel[]) => void;
 }
 
-// Camera & world bounds
-const MIN_ALT = 0.065;
-const MAX_ALT = 145.0;
+// Camera bounds on the GLOBE_RADIUS = 63.71 sphere (1 unit = 100 km)
+const MIN_ALT = 0.07;
+const MAX_ALT = 215.0;
 const MIN_PITCH_DEG = 22.0;
-const MAX_PITCH_DEG = 86.0;
+const MAX_PITCH_DEG = 88.0;
+const MAX_TARGET_LAT = 82.0;
 const CAMERA_FOV_DEG = 45.0;
 const CAMERA_FOV_RAD = (CAMERA_FOV_DEG * Math.PI) / 180;
 const TAN_HALF_FOV = Math.tan(CAMERA_FOV_RAD * 0.5);
+const DEG_TO_RAD = Math.PI / 180;
+const RAD_TO_DEG = 180 / Math.PI;
 
-const PLAYABLE_Z_MIN = PLAYABLE_V_MIN * WORLD_SIZE - HALF_WORLD;
-const PLAYABLE_Z_MAX = PLAYABLE_V_MAX * WORLD_SIZE - HALF_WORLD;
-const PICK_V_MIN = PLAYABLE_V_MIN - 0.05;
-const PICK_V_MAX = PLAYABLE_V_MAX + 0.05;
-const REF_METERS_PER_WORLD_UNIT = (EARTH_CIRCUMFERENCE_M * 0.82) / WORLD_SIZE;
+// Initial orbital 3D globe view (matches THEATER_PRESETS[0] 地球全景)
+const INITIAL_LAT = 30.0;
+const INITIAL_LON = 92.0;
+const INITIAL_ALT = 168.0;
+const INITIAL_PITCH_DEG = 88.0;
+const INITIAL_YAW_DEG = 0.0;
+
+// Timing & ray-march precision
+const FLY_DURATION_SEC = 0.95;
+const CLICK_MAX_DRAG_PX = 5;
+const HOVER_INTERVAL_MS = 45;
+const TELEMETRY_INTERVAL_MS = 100;
+const RAYMARCH_STEPS = 32;
+const RAYMARCH_REFINE_STEPS = 7;
 
 // Screen-space label de-overlap & HUD safe zones (px)
 const LABEL_DEOVERLAP_DX = 112;
@@ -72,29 +83,41 @@ const HUD_MINIMAP_FADE_X = 276;
 const HUD_MINIMAP_CULL_MARGIN = 248;
 const HUD_MINIMAP_FADE_MARGIN = 266;
 
-// Initial dramatic sunlit East-Asia / Eurasian overview
-const INITIAL_LAT = 33.5;
-const INITIAL_LON = 103.5;
-const INITIAL_ALT = 22.0;
-const INITIAL_PITCH_DEG = 45.0;
-const INITIAL_YAW_DEG = -6.0;
-
-// Timing & interaction tuning
-const FLY_DURATION_SEC = 0.9;
-const CLICK_MAX_DRAG_PX = 5;
-const HOVER_INTERVAL_MS = 45;
-const TELEMETRY_INTERVAL_MS = 100;
-const RAYMARCH_STEPS = 28;
-const RAYMARCH_REFINE_STEPS = 6;
-
 interface LandmarkCacheEntry {
   landmark: EarthLandmark;
-  canonicalX: number;
-  canonicalZ: number;
   u: number;
   v: number;
+  normal: THREE.Vector3;
+  orientation: THREE.Quaternion;
   isPass: boolean;
+  isPassFortress: boolean;
   priority: number;
+}
+
+interface PassFortressEntry {
+  landmarkIndex: number;
+  landmark: EarthLandmark;
+  u: number;
+  v: number;
+  normal: THREE.Vector3;
+  group: THREE.Group;
+  gem: THREE.Mesh;
+  ring: THREE.Mesh;
+  phase: number;
+  lastScale: number;
+  visible: boolean;
+}
+
+interface ReconBeaconEntry {
+  pin: ReconPin;
+  u: number;
+  v: number;
+  normal: THREE.Vector3;
+  group: THREE.Group;
+  diamond: THREE.Mesh;
+  pulseRing: THREE.Mesh;
+  phase: number;
+  lastScale: number;
 }
 
 interface LabelCandidate {
@@ -108,26 +131,13 @@ interface ScreenBox {
   y: number;
 }
 
-interface ReconBeaconEntry {
-  pin: ReconPin;
-  canonicalX: number;
-  canonicalZ: number;
-  u: number;
-  v: number;
-  group: THREE.Group;
-  diamond: THREE.Mesh;
-  pulseRing: THREE.Mesh;
-  phase: number;
-  lastScale: number;
-}
-
 interface FlyAnimation {
   elapsed: number;
   duration: number;
-  startX: number;
-  endX: number;
-  startZ: number;
-  endZ: number;
+  startLat: number;
+  endLat: number;
+  startLon: number;
+  endLon: number;
   startLogAlt: number;
   endLogAlt: number;
   arcLogBoost: number;
@@ -137,24 +147,20 @@ interface FlyAnimation {
   endYaw: number;
 }
 
+interface SpherePickResult {
+  lat: number;
+  lon: number;
+  u: number;
+  v: number;
+  x: number;
+  y: number;
+  z: number;
+}
+
 type DragMode = 'none' | 'pan' | 'orbit';
 
-function nearestWrappedX(canonicalX: number, referenceX: number): number {
-  let dx = canonicalX - referenceX;
-  while (dx > HALF_WORLD) dx -= WORLD_SIZE;
-  while (dx < -HALF_WORLD) dx += WORLD_SIZE;
-  return referenceX + dx;
-}
-
-function shortestWrapDeltaX(fromX: number, toX: number): number {
-  let dx = wrapWorldX(toX) - wrapWorldX(fromX);
-  if (dx > HALF_WORLD) dx -= WORLD_SIZE;
-  if (dx < -HALF_WORLD) dx += WORLD_SIZE;
-  return dx;
-}
-
 function normalizeAngleDeg(deg: number): number {
-  let a = ((deg + 180) % 360 + 360) % 360 - 180;
+  let a = (((deg + 180) % 360) + 360) % 360 - 180;
   if (a === -180) a = 180;
   return a;
 }
@@ -176,30 +182,47 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-/**
- * Steeper-exponent adaptive vertical relief curve:
- * - Canyon / 关隘 zoom (alt=0.08–0.95): ~1.4×–2.5× natural sculptural valleys (zero vertical spikes)
- * - Regional theater (alt=4.8–22): ~6×–12.5× readable mountain chains & corridors
- * - Planetary orbit (alt=118–140): ~24.5×–26× unmistakable heroic Himalayas & Andes
- */
-function computeSceneHeightScale(cameraAltitude: number, userReliefMultiplier: number): number {
-  const minAlt = 0.08;
-  const maxAlt = 140.0;
-  const logMin = Math.log2(minAlt);
-  const logMax = Math.log2(maxAlt);
-  const t = clamp(
-    (Math.log2(Math.max(cameraAltitude, minAlt)) - logMin) / (logMax - logMin),
-    0,
-    1
-  );
-  const exaggeration = lerp(1.4, 26.0, Math.pow(t, 2.8));
-  return (exaggeration * userReliefMultiplier) / REF_METERS_PER_WORLD_UNIT;
-}
-
 function getLandmarkPriority(category: EarthLandmark['category']): number {
   if (category === 'pass' || category === 'strait') return 3;
   if (category === 'mountain') return 2;
   return 1;
+}
+
+function buildSurfaceQuaternion(latDeg: number, lonDeg: number, yawDeg = 0): THREE.Quaternion {
+  const enu = getENUFrame(latDeg, lonDeg);
+  const east = new THREE.Vector3(enu.east.x, enu.east.y, enu.east.z);
+  const up = new THREE.Vector3(enu.up.x, enu.up.y, enu.up.z);
+  const south = new THREE.Vector3(-enu.north.x, -enu.north.y, -enu.north.z);
+  // Right-handed basis: east (+X) × up (+Y) = -north = south (+Z)
+  const basis = new THREE.Matrix4().makeBasis(east, up, south);
+  const q = new THREE.Quaternion().setFromRotationMatrix(basis);
+  if (yawDeg !== 0) {
+    const spin = new THREE.Quaternion().setFromAxisAngle(
+      new THREE.Vector3(0, 1, 0),
+      yawDeg * DEG_TO_RAD
+    );
+    q.multiply(spin);
+  }
+  return q;
+}
+
+function intersectRaySphere(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  radius: number
+): { hit: boolean; t0: number; t1: number } {
+  const b = ox * dx + oy * dy + oz * dz;
+  const c = ox * ox + oy * oy + oz * oz - radius * radius;
+  const disc = b * b - c;
+  if (disc < 0) {
+    return { hit: false, t0: 0, t1: 0 };
+  }
+  const s = Math.sqrt(disc);
+  return { hit: true, t0: -b - s, t1: -b + s };
 }
 
 export class EarthScene {
@@ -210,45 +233,46 @@ export class EarthScene {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private renderer: THREE.WebGLRenderer | null = null;
+  private readonly ambientLight: THREE.AmbientLight;
   private readonly sunLight: THREE.DirectionalLight;
   private readonly hemiLight: THREE.HemisphereLight;
-  private readonly bgColor = new THREE.Color(0x1f3954);
-  private readonly fogLowNatural = new THREE.Color(0x7497b3);
-  private readonly fogMidNatural = new THREE.Color(0x2a4866);
-  private readonly fogHighNatural = new THREE.Color(0x0c1929);
-  private readonly fogLowOverlay = new THREE.Color(0x25384b);
-  private readonly fogHighOverlay = new THREE.Color(0x0b1521);
+  private readonly bgColor = new THREE.Color(0x040810);
+  private readonly fogCanyonNatural = new THREE.Color(0x6d90ae);
+  private readonly fogRegionalNatural = new THREE.Color(0x1b334d);
+  private readonly fogSpace = new THREE.Color(0x040810);
+  private readonly fogLowOverlay = new THREE.Color(0x1f3245);
 
   // Terrain engine
   private store: TerrainDataStore | null = null;
   private quadtree: QuadtreeTerrain | null = null;
 
-  // Render settings & user controls state
+  // Render settings & user control state
   private mapMode: MapMode = 'natural';
   private reliefMultiplier = 1.0;
   private sunAzimuthDeg = 315;
-  private showHex = false;
+  private showHex = true;
+  private showRoads = true;
   private hexScale: HexGridScale = 'auto';
   private showLandmarks = true;
   private showPasses = true;
 
   private readonly renderSettings: TerrainRenderSettings;
 
-  // Camera state (damped goal -> current)
-  private currX: number;
-  private currZ: number;
-  private currTargetY = 0;
+  // Spherical camera state (damped goal -> current)
+  private currLat = INITIAL_LAT;
+  private currLon = INITIAL_LON;
+  private currTargetElevY = 0;
   private currAlt = INITIAL_ALT;
   private currPitchDeg = INITIAL_PITCH_DEG;
   private currYawDeg = INITIAL_YAW_DEG;
 
-  private goalX: number;
-  private goalZ: number;
+  private goalLat = INITIAL_LAT;
+  private goalLon = INITIAL_LON;
   private goalAlt = INITIAL_ALT;
   private goalPitchDeg = INITIAL_PITCH_DEG;
   private goalYawDeg = INITIAL_YAW_DEG;
 
-  private currentHeightScale = computeSceneHeightScale(INITIAL_ALT, 1.0);
+  private currentHeightScale = computeSphereHeightScale(INITIAL_ALT, 1.0);
   private flyAnim: FlyAnimation | null = null;
 
   // Viewport & animation loop
@@ -279,19 +303,40 @@ export class EarthScene {
   private lastHoverSampleMs = 0;
   private readonly keysDown = new Set<string>();
 
-  // Hover & selection state (canonical wrapped X in [-HALF_WORLD, HALF_WORLD])
-  private hoverCanonicalXZ: { x: number; z: number } | null = null;
-  private selectedCanonicalXZ: { x: number; z: number } | null = null;
+  // Hover & selection state (in lat/lon + Mercator UV)
+  private hoverLocation: { lat: number; lon: number; u: number; v: number } | null = null;
+  private selectedLocation: { lat: number; lon: number; u: number; v: number } | null = null;
   private selectedLastDemZoom = -1;
 
-  // 3D Recon Pass Beacons
+  // 3D Sculptural 关隘 Fortress Gates & User Recon Beacons
+  private readonly passFortressGroup = new THREE.Group();
   private readonly beaconGroup = new THREE.Group();
+  private readonly passFortresses: PassFortressEntry[] = [];
+  private readonly passFortressByLandmarkIndex = new Map<number, PassFortressEntry>();
   private reconPins: ReconPin[] = [];
   private beaconEntries: ReconBeaconEntry[] = [];
-  private readonly beaconRingGeo: THREE.RingGeometry;
-  private readonly beaconPulseGeo: THREE.RingGeometry;
+
+  // Shared 3D fortress & beacon geometries/materials
+  private readonly fortWingGeo: THREE.BoxGeometry;
+  private readonly fortLintelGeo: THREE.BoxGeometry;
+  private readonly fortParapetGeo: THREE.BoxGeometry;
+  private readonly fortTowerGeo: THREE.BoxGeometry;
+  private readonly fortRoofGeo: THREE.ConeGeometry;
+  private readonly fortCenterRoofGeo: THREE.ConeGeometry;
+  private readonly fortBaseRingGeo: THREE.RingGeometry;
+  private readonly fortPulseRingGeo: THREE.RingGeometry;
+  private readonly fortSpireGeo: THREE.CylinderGeometry;
+  private readonly fortGemGeo: THREE.OctahedronGeometry;
   private readonly beaconPillarGeo: THREE.CylinderGeometry;
   private readonly beaconDiamondGeo: THREE.OctahedronGeometry;
+
+  private readonly fortStoneMat: THREE.MeshStandardMaterial;
+  private readonly fortRoofMat: THREE.MeshStandardMaterial;
+  private readonly fortGoldStoneMat: THREE.MeshStandardMaterial;
+  private readonly fortGoldRoofMat: THREE.MeshStandardMaterial;
+  private readonly fortPassRingMat: THREE.MeshBasicMaterial;
+  private readonly fortPassSpireMat: THREE.MeshBasicMaterial;
+  private readonly fortPassGemMat: THREE.MeshStandardMaterial;
   private readonly beaconRingMat: THREE.MeshBasicMaterial;
   private readonly beaconPulseMat: THREE.MeshBasicMaterial;
   private readonly beaconPillarMat: THREE.MeshBasicMaterial;
@@ -310,18 +355,14 @@ export class EarthScene {
   private readonly raycaster = new THREE.Raycaster();
   private readonly tmpNdc = new THREE.Vector2();
   private readonly tmpVec3 = new THREE.Vector3();
+  private readonly tmpVec3B = new THREE.Vector3();
+  private readonly tmpCamDir = new THREE.Vector3();
   private readonly tmpCamForward = new THREE.Vector3();
   private readonly tmpToPoint = new THREE.Vector3();
 
   constructor(container: HTMLElement, callbacks: EarthSceneCallbacks) {
     this.container = container;
     this.callbacks = callbacks;
-
-    const initialXZ = lonLatToWorldXZ(INITIAL_LON, INITIAL_LAT);
-    this.currX = wrapWorldX(initialXZ.x);
-    this.currZ = clamp(initialXZ.z, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
-    this.goalX = this.currX;
-    this.goalZ = this.currZ;
 
     this.scene = new THREE.Scene();
     this.scene.background = this.bgColor;
@@ -332,80 +373,151 @@ export class EarthScene {
     this.camera = new THREE.PerspectiveCamera(
       CAMERA_FOV_DEG,
       this.viewportWidth / this.viewportHeight,
-      0.1,
-      500
+      1.0,
+      1800
     );
 
-    // Subtle lights for 3D recon beacon crystals
-    this.hemiLight = new THREE.HemisphereLight(0xdce8f7, 0x3b4859, 0.75);
-    this.sunLight = new THREE.DirectionalLight(0xfff4df, 1.35);
+    // Omnidirectional + sunlit lighting for 3D fortress gates & golden beacon crystals
+    this.ambientLight = new THREE.AmbientLight(0xe4edf8, 0.72);
+    this.hemiLight = new THREE.HemisphereLight(0xf5f8ff, 0x806f58, 0.95);
+    this.sunLight = new THREE.DirectionalLight(0xfff4df, 1.6);
+    this.scene.add(this.ambientLight);
     this.scene.add(this.hemiLight);
     this.scene.add(this.sunLight);
 
+    this.passFortressGroup.name = 'pass-fortresses';
+    this.passFortressGroup.frustumCulled = false;
     this.beaconGroup.name = 'recon-beacons';
     this.beaconGroup.frustumCulled = false;
+    this.scene.add(this.passFortressGroup);
     this.scene.add(this.beaconGroup);
 
-    // Shared beacon geometries & materials (elevated clearance to stand proudly above rugged passes)
-    this.beaconRingGeo = new THREE.RingGeometry(0.2, 0.28, 24);
-    this.beaconRingGeo.rotateX(-Math.PI * 0.5);
-    this.beaconPulseGeo = new THREE.RingGeometry(0.3, 0.35, 24);
-    this.beaconPulseGeo.rotateX(-Math.PI * 0.5);
-    this.beaconPillarGeo = new THREE.CylinderGeometry(0.022, 0.048, 1.65, 10, 1, true);
-    this.beaconPillarGeo.translate(0, 0.825, 0);
-    this.beaconDiamondGeo = new THREE.OctahedronGeometry(0.19, 0);
-    this.beaconDiamondGeo.scale(0.88, 1.5, 0.88);
+    // Shared sculptural 关隘 Fortress Gate geometries
+    this.fortWingGeo = new THREE.BoxGeometry(0.32, 0.36, 0.25);
+    this.fortLintelGeo = new THREE.BoxGeometry(0.42, 0.18, 0.22);
+    this.fortParapetGeo = new THREE.BoxGeometry(0.98, 0.08, 0.28);
+    this.fortTowerGeo = new THREE.BoxGeometry(0.24, 0.44, 0.24);
+    this.fortRoofGeo = new THREE.ConeGeometry(0.21, 0.18, 4);
+    this.fortRoofGeo.rotateY(Math.PI * 0.25);
+    this.fortCenterRoofGeo = new THREE.ConeGeometry(0.25, 0.17, 4);
+    this.fortCenterRoofGeo.rotateY(Math.PI * 0.25);
 
-    this.beaconRingMat = new THREE.MeshBasicMaterial({
-      color: 0xf2c567,
+    this.fortBaseRingGeo = new THREE.RingGeometry(0.46, 0.56, 28);
+    this.fortBaseRingGeo.rotateX(-Math.PI * 0.5);
+    this.fortPulseRingGeo = new THREE.RingGeometry(0.60, 0.67, 28);
+    this.fortPulseRingGeo.rotateX(-Math.PI * 0.5);
+
+    this.fortSpireGeo = new THREE.CylinderGeometry(0.018, 0.042, 0.68, 8, 1, true);
+    this.fortSpireGeo.translate(0, 0.34, 0);
+    this.fortGemGeo = new THREE.OctahedronGeometry(0.15, 0);
+    this.fortGemGeo.scale(0.88, 1.45, 0.88);
+
+    this.beaconPillarGeo = new THREE.CylinderGeometry(0.024, 0.052, 1.55, 10, 1, true);
+    this.beaconPillarGeo.translate(0, 0.775, 0);
+    this.beaconDiamondGeo = new THREE.OctahedronGeometry(0.21, 0);
+    this.beaconDiamondGeo.scale(0.88, 1.52, 0.88);
+
+    // Fortress & beacon materials (low metalness without envMap so stone & gold read crisply lit from all angles)
+    this.fortStoneMat = new THREE.MeshStandardMaterial({
+      color: 0xd2c0a4,
+      emissive: 0x4a3d2b,
+      emissiveIntensity: 0.48,
+      metalness: 0.06,
+      roughness: 0.72,
+    });
+    this.fortRoofMat = new THREE.MeshStandardMaterial({
+      color: 0xe6b85c,
+      emissive: 0x6e4a16,
+      emissiveIntensity: 0.52,
+      metalness: 0.16,
+      roughness: 0.38,
+    });
+    this.fortGoldStoneMat = new THREE.MeshStandardMaterial({
+      color: 0xe3ca94,
+      emissive: 0x664818,
+      emissiveIntensity: 0.52,
+      metalness: 0.12,
+      roughness: 0.5,
+    });
+    this.fortGoldRoofMat = new THREE.MeshStandardMaterial({
+      color: 0xffe285,
+      emissive: 0xc98a1c,
+      emissiveIntensity: 0.62,
+      metalness: 0.18,
+      roughness: 0.3,
+    });
+    this.fortPassRingMat = new THREE.MeshBasicMaterial({
+      color: 0xf2c66d,
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.78,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.fortPassSpireMat = new THREE.MeshBasicMaterial({
+      color: 0xfad47a,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.fortPassGemMat = new THREE.MeshStandardMaterial({
+      color: 0xffe494,
+      emissive: 0xe09a24,
+      emissiveIntensity: 0.72,
+      metalness: 0.18,
+      roughness: 0.24,
+    });
+    this.beaconRingMat = new THREE.MeshBasicMaterial({
+      color: 0xffd16b,
+      transparent: true,
+      opacity: 0.92,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
     this.beaconPulseMat = new THREE.MeshBasicMaterial({
-      color: 0xffe29a,
+      color: 0xffe6a3,
       transparent: true,
-      opacity: 0.5,
+      opacity: 0.56,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
     this.beaconPillarMat = new THREE.MeshBasicMaterial({
-      color: 0xf9d57e,
+      color: 0xffdc80,
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.9,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
     this.beaconDiamondMatS = new THREE.MeshStandardMaterial({
-      color: 0xffe07d,
-      emissive: 0xd49424,
-      emissiveIntensity: 0.55,
-      metalness: 0.65,
-      roughness: 0.2,
+      color: 0xffe994,
+      emissive: 0xe8a422,
+      emissiveIntensity: 0.82,
+      metalness: 0.18,
+      roughness: 0.22,
     });
     this.beaconDiamondMatA = new THREE.MeshStandardMaterial({
-      color: 0xf5be62,
-      emissive: 0xb8741c,
-      emissiveIntensity: 0.45,
-      metalness: 0.55,
+      color: 0xffcf75,
+      emissive: 0xcc821e,
+      emissiveIntensity: 0.68,
+      metalness: 0.16,
       roughness: 0.28,
     });
     this.beaconDiamondMatDefault = new THREE.MeshStandardMaterial({
-      color: 0xe3ca8e,
-      emissive: 0x8f7438,
-      emissiveIntensity: 0.38,
-      metalness: 0.45,
-      roughness: 0.35,
+      color: 0xf0d89c,
+      emissive: 0xa68238,
+      emissiveIntensity: 0.55,
+      metalness: 0.14,
+      roughness: 0.34,
     });
 
     this.renderSettings = {
       mapMode: this.mapMode,
       showHex: this.showHex,
+      showRoads: this.showRoads,
       hexSpacingWorld: this.computeHexSpacingWorld(this.currAlt),
       sunDir: new THREE.Vector3(),
-      hoverWorldXZ: new THREE.Vector2(),
-      selectedWorldXZ: new THREE.Vector2(),
+      hoverMercUV: new THREE.Vector2(),
+      selectedMercUV: new THREE.Vector2(),
       hasHover: false,
       hasSelected: false,
       cameraPos: new THREE.Vector3(),
@@ -414,19 +526,24 @@ export class EarthScene {
     this.updateSunDirection();
     this.updateAtmosphereColors();
 
-    // Precompute landmark spatial coordinates & output projection buffer
+    // Precompute landmark sphere normals, ENU orientations & output projection buffers
     this.landmarkEntries = EARTH_LANDMARKS.map((landmark) => {
-      const xz = lonLatToWorldXZ(landmark.lon, landmark.lat);
-      const canonicalX = wrapWorldX(xz.x);
-      const canonicalZ = clamp(xz.z, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
-      const uv = worldXZToMercatorUV(canonicalX, canonicalZ);
+      const uv = lonLatToMercatorUV(landmark.lon, landmark.lat);
+      const n = sphereNormal(landmark.lat, landmark.lon);
+      const isPass = landmark.category === 'pass' || landmark.category === 'strait';
+      const isPassFortress = landmark.category === 'pass';
       return {
         landmark,
-        canonicalX,
-        canonicalZ,
         u: uv.u,
         v: uv.v,
-        isPass: landmark.category === 'pass' || landmark.category === 'strait',
+        normal: new THREE.Vector3(n.x, n.y, n.z),
+        orientation: buildSurfaceQuaternion(
+          landmark.lat,
+          landmark.lon,
+          landmark.focusYawDeg ?? 0
+        ),
+        isPass,
+        isPassFortress,
         priority: getLandmarkPriority(landmark.category),
       };
     });
@@ -438,6 +555,8 @@ export class EarthScene {
       visible: false,
       opacity: 0,
     }));
+
+    this.buildPassFortresses();
   }
 
   public async init(): Promise<void> {
@@ -478,20 +597,20 @@ export class EarthScene {
       this.quadtree = new QuadtreeTerrain(store);
       this.scene.add(this.quadtree.group);
 
-      // Snap initial target elevation so frame 1 is perfectly grounded
-      this.currentHeightScale = computeSceneHeightScale(this.currAlt, this.reliefMultiplier);
-      const uv = worldXZToMercatorUV(this.currX, this.currZ);
+      // Snap initial surface elevation so frame 1 is grounded cleanly
+      this.currentHeightScale = computeSphereHeightScale(this.currAlt, this.reliefMultiplier);
+      const uv = lonLatToMercatorUV(this.currLon, this.currLat);
       const initElev = store.sampleElevationMeters(uv.u, uv.v).elev;
-      this.currTargetY = elevationToWorldY(initElev, this.currentHeightScale);
+      this.currTargetElevY = elevationToWorldY(initElev, this.currentHeightScale);
 
-      // Sync any recon pins passed before init finished
+      // Sync any user recon pins supplied before init completed
       this.rebuildBeacons();
 
       this.initialized = true;
       this.startPerfMs = performance.now();
       this.lastFrameMs = this.startPerfMs;
 
-      // Render one synchronous frame before revealing scene
+      // Render one synchronous frame before revealing the globe
       this.stepAndRender(this.startPerfMs, 0.016);
       this.callbacks.onLoaded?.();
 
@@ -513,6 +632,11 @@ export class EarthScene {
 
     this.detachEvents();
     this.clearBeacons();
+    for (const entry of this.passFortresses) {
+      this.passFortressGroup.remove(entry.group);
+    }
+    this.passFortresses.length = 0;
+    this.passFortressByLandmarkIndex.clear();
 
     if (this.quadtree) {
       this.scene.remove(this.quadtree.group);
@@ -525,10 +649,26 @@ export class EarthScene {
       this.store = null;
     }
 
-    this.beaconRingGeo.dispose();
-    this.beaconPulseGeo.dispose();
+    this.fortWingGeo.dispose();
+    this.fortLintelGeo.dispose();
+    this.fortParapetGeo.dispose();
+    this.fortTowerGeo.dispose();
+    this.fortRoofGeo.dispose();
+    this.fortCenterRoofGeo.dispose();
+    this.fortBaseRingGeo.dispose();
+    this.fortPulseRingGeo.dispose();
+    this.fortSpireGeo.dispose();
+    this.fortGemGeo.dispose();
     this.beaconPillarGeo.dispose();
     this.beaconDiamondGeo.dispose();
+
+    this.fortStoneMat.dispose();
+    this.fortRoofMat.dispose();
+    this.fortGoldStoneMat.dispose();
+    this.fortGoldRoofMat.dispose();
+    this.fortPassRingMat.dispose();
+    this.fortPassSpireMat.dispose();
+    this.fortPassGemMat.dispose();
     this.beaconRingMat.dispose();
     this.beaconPulseMat.dispose();
     this.beaconPillarMat.dispose();
@@ -566,6 +706,11 @@ export class EarthScene {
     this.renderSettings.showHex = v;
   }
 
+  public setShowRoads(v: boolean): void {
+    this.showRoads = v;
+    this.renderSettings.showRoads = v;
+  }
+
   public setHexScale(scale: HexGridScale): void {
     this.hexScale = scale;
   }
@@ -590,10 +735,9 @@ export class EarthScene {
     pitchDeg?: number;
     yawDeg?: number;
   }): void {
-    const xz = lonLatToWorldXZ(target.lon, target.lat);
-    const targetZ = clamp(xz.z, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
-    const deltaX = shortestWrapDeltaX(this.currX, xz.x);
-    const endX = this.currX + deltaX;
+    const endLat = clamp(target.lat, -MAX_TARGET_LAT, MAX_TARGET_LAT);
+    const deltaLon = shortestAngleDeltaDeg(this.currLon, target.lon);
+    const endLon = this.currLon + deltaLon;
 
     const endAlt = clamp(target.altitude ?? this.goalAlt, MIN_ALT, MAX_ALT);
     const endPitch = clamp(target.pitchDeg ?? this.goalPitchDeg, MIN_PITCH_DEG, MAX_PITCH_DEG);
@@ -603,23 +747,28 @@ export class EarthScene {
     const startLogAlt = Math.log(Math.max(this.currAlt, MIN_ALT));
     const endLogAlt = Math.log(Math.max(endAlt, MIN_ALT));
 
-    // Gentle orbital lift arc only for large cross-continental jumps while zoomed in
-    const horizDist = Math.hypot(deltaX, targetZ - this.currZ);
+    // Gentle orbital swoop arc for long intercontinental flights while zoomed in
+    const avgLatRad = ((this.currLat + endLat) * 0.5) * DEG_TO_RAD;
+    const angularDistRad = Math.hypot(
+      (endLat - this.currLat) * DEG_TO_RAD,
+      deltaLon * DEG_TO_RAD * Math.max(0.2, Math.cos(avgLatRad))
+    );
+    const arcWorldDist = angularDistRad * GLOBE_RADIUS;
     const maxEndAlt = Math.max(this.currAlt, endAlt);
     let arcLogBoost = 0;
-    if (horizDist > maxEndAlt * 2.5) {
-      const idealPeakAlt = clamp(horizDist * 0.42, maxEndAlt, MAX_ALT * 0.85);
+    if (arcWorldDist > maxEndAlt * 2.4) {
+      const idealPeakAlt = clamp(arcWorldDist * 0.55, maxEndAlt, MAX_ALT * 0.85);
       const midLog = 0.5 * (startLogAlt + endLogAlt);
-      arcLogBoost = Math.max(0, Math.log(idealPeakAlt) - midLog) * 0.55;
+      arcLogBoost = Math.max(0, Math.log(idealPeakAlt) - midLog) * 0.6;
     }
 
     this.flyAnim = {
       elapsed: 0,
       duration: FLY_DURATION_SEC,
-      startX: this.currX,
-      endX,
-      startZ: this.currZ,
-      endZ: targetZ,
+      startLat: this.currLat,
+      endLat,
+      startLon: this.currLon,
+      endLon,
       startLogAlt,
       endLogAlt,
       arcLogBoost,
@@ -629,9 +778,8 @@ export class EarthScene {
       endYaw,
     };
 
-    // Keep goals aligned in case animation is cancelled mid-flight
-    this.goalX = endX;
-    this.goalZ = targetZ;
+    this.goalLat = endLat;
+    this.goalLon = endLon;
     this.goalAlt = endAlt;
     this.goalPitchDeg = endPitch;
     this.goalYawDeg = endYaw;
@@ -639,7 +787,16 @@ export class EarthScene {
 
   public togglePitchPreset(): void {
     this.cancelFlyTo();
-    this.goalPitchDeg = this.goalPitchDeg > 64 ? 40 : 82;
+    const effPitch = this.getEffectivePitchDeg(this.goalPitchDeg, this.goalAlt);
+    if (effPitch > 64) {
+      this.goalPitchDeg = 38;
+      // If currently high in orbital space where pitch is auto-leveled, smoothly descend to regional tilt
+      if (this.goalAlt > 44) {
+        this.goalAlt = 28;
+      }
+    } else {
+      this.goalPitchDeg = 86;
+    }
   }
 
   public resetNorth(): void {
@@ -654,26 +811,23 @@ export class EarthScene {
   }
 
   public selectAtLatLon(lat: number, lon: number): void {
-    const xz = lonLatToWorldXZ(lon, lat);
-    const canonicalX = wrapWorldX(xz.x);
-    const canonicalZ = clamp(xz.z, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
+    const clampedLat = clamp(lat, -MAX_TARGET_LAT, MAX_TARGET_LAT);
+    const normLon = normalizeAngleDeg(lon);
+    const uv = lonLatToMercatorUV(normLon, clampedLat);
 
-    this.selectedCanonicalXZ = { x: canonicalX, z: canonicalZ };
-    this.renderSettings.selectedWorldXZ.set(
-      nearestWrappedX(canonicalX, this.currX),
-      canonicalZ
-    );
+    this.selectedLocation = { lat: clampedLat, lon: normLon, u: uv.u, v: uv.v };
+    this.renderSettings.selectedMercUV.set(uv.u, uv.v);
     this.renderSettings.hasSelected = true;
 
     if (this.store) {
-      const info = this.store.sampleTerrainInfo(canonicalX, canonicalZ);
+      const info = this.store.sampleTerrainInfoLatLon(clampedLat, normLon);
       this.selectedLastDemZoom = info.demZoom;
       this.callbacks.onSelectTerrain?.(info);
     }
   }
 
   public clearSelection(): void {
-    this.selectedCanonicalXZ = null;
+    this.selectedLocation = null;
     this.selectedLastDemZoom = -1;
     this.renderSettings.hasSelected = false;
     this.callbacks.onSelectTerrain?.(null);
@@ -702,60 +856,57 @@ export class EarthScene {
 
     const timeSec = (nowMs - this.startPerfMs) * 0.001;
 
-    // 1. Apply held keyboard controls & update camera smoothing / flyTo
+    // 1. Apply held keyboard controls & update spherical camera damping / flyTo
     this.applyKeyboardInput(dt);
     this.updateCameraMotion(dt);
 
-    // 2. Adaptive vertical relief exaggeration & grounded target elevation
-    this.currentHeightScale = computeSceneHeightScale(this.currAlt, this.reliefMultiplier);
-    const centerUV = worldXZToMercatorUV(this.currX, this.currZ);
+    // 2. Adaptive spherical radial exaggeration & grounded target elevation
+    this.currentHeightScale = computeSphereHeightScale(this.currAlt, this.reliefMultiplier);
+    const centerUV = lonLatToMercatorUV(this.currLon, this.currLat);
     const centerElev = this.store.sampleElevationMeters(centerUV.u, centerUV.v).elev;
-    const desiredTargetY = elevationToWorldY(centerElev, this.currentHeightScale);
+    const desiredTargetElevY = elevationToWorldY(centerElev, this.currentHeightScale);
     const targetYLerp = 1 - Math.exp(-12 * dt);
-    this.currTargetY = lerp(this.currTargetY, desiredTargetY, targetYLerp);
+    this.currTargetElevY = lerp(this.currTargetElevY, desiredTargetElevY, targetYLerp);
 
-    // 3. Position camera from spherical offset (altitude, pitchDeg, yawDeg) + terrain clearance
+    // 3. Position camera using zero-gimbal-lock local ENU tangent frame
     this.applyCameraTransform();
 
-    // 4. Update atmosphere, hex grid spacing, hover/selection wrapped coordinates
+    // 4. Update directional sunlit globe lighting, space-to-atmosphere sky, hex spacing, UV picks
+    this.updateSunDirection();
     this.updateAtmosphereColors();
     this.renderSettings.hexSpacingWorld = this.computeHexSpacingWorld(this.currAlt);
     this.renderSettings.cameraPos.copy(this.camera.position);
 
-    if (this.hoverCanonicalXZ) {
-      this.renderSettings.hoverWorldXZ.set(
-        nearestWrappedX(this.hoverCanonicalXZ.x, this.currX),
-        this.hoverCanonicalXZ.z
-      );
+    if (this.hoverLocation) {
+      this.renderSettings.hoverMercUV.set(this.hoverLocation.u, this.hoverLocation.v);
       this.renderSettings.hasHover = true;
     } else {
       this.renderSettings.hasHover = false;
     }
 
-    if (this.selectedCanonicalXZ) {
-      this.renderSettings.selectedWorldXZ.set(
-        nearestWrappedX(this.selectedCanonicalXZ.x, this.currX),
-        this.selectedCanonicalXZ.z
-      );
+    if (this.selectedLocation) {
+      this.renderSettings.selectedMercUV.set(this.selectedLocation.u, this.selectedLocation.v);
       this.renderSettings.hasSelected = true;
     } else {
       this.renderSettings.hasSelected = false;
     }
 
-    // 5. Update Quadtree LOD terrain & 3D recon pass beacons
+    // 5. Update Spherical Quadtree LOD terrain, 3D Pass Fortress Gates & User Recon Beacons
     this.lastTileStats = this.quadtree.update(
       this.camera,
-      this.currX,
+      this.currAlt,
+      { lon: this.currLon, lat: this.currLat },
       timeSec,
       this.currentHeightScale,
       this.renderSettings
     );
+    this.updatePassFortresses(timeSec);
     this.updateBeacons(timeSec);
 
     // 6. Render WebGL frame
     this.renderer.render(this.scene, this.camera);
 
-    // 7. 60fps imperative screen-space label projection
+    // 7. 60fps horizon-occluded, priority de-overlapped screen-space label projection
     this.projectAllLabels();
 
     // 8. Throttled hover ray-march sampling (~22Hz)
@@ -778,15 +929,25 @@ export class EarthScene {
     }
   }
 
+  private getEffectivePitchDeg(pitchDeg: number, altitude: number): number {
+    // Auto-leveling orbital pitch: smoothly raise minimum pitch toward 88° as camera climbs into space
+    const orbitalT = smoothstep(38.0, 125.0, altitude);
+    const minPitch = lerp(MIN_PITCH_DEG, MAX_PITCH_DEG, orbitalT);
+    return clamp(Math.max(pitchDeg, minPitch), MIN_PITCH_DEG, MAX_PITCH_DEG);
+  }
+
   private updateCameraMotion(dt: number): void {
     if (this.flyAnim) {
       this.flyAnim.elapsed += dt;
       const rawT = clamp(this.flyAnim.elapsed / this.flyAnim.duration, 0, 1);
-      // Cubic ease-out: 1 - (1 - t)^3
       const ease = 1 - Math.pow(1 - rawT, 3);
 
-      this.currX = lerp(this.flyAnim.startX, this.flyAnim.endX, ease);
-      this.currZ = clamp(lerp(this.flyAnim.startZ, this.flyAnim.endZ, ease), PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
+      this.currLat = clamp(
+        lerp(this.flyAnim.startLat, this.flyAnim.endLat, ease),
+        -MAX_TARGET_LAT,
+        MAX_TARGET_LAT
+      );
+      this.currLon = lerp(this.flyAnim.startLon, this.flyAnim.endLon, ease);
       const logAlt =
         lerp(this.flyAnim.startLogAlt, this.flyAnim.endLogAlt, ease) +
         Math.sin(Math.PI * rawT) * this.flyAnim.arcLogBoost;
@@ -798,8 +959,8 @@ export class EarthScene {
       );
       this.currYawDeg = lerp(this.flyAnim.startYaw, this.flyAnim.endYaw, ease);
 
-      this.goalX = this.currX;
-      this.goalZ = this.currZ;
+      this.goalLat = this.currLat;
+      this.goalLon = this.currLon;
       this.goalAlt = this.currAlt;
       this.goalPitchDeg = this.currPitchDeg;
       this.goalYawDeg = this.currYawDeg;
@@ -811,16 +972,14 @@ export class EarthScene {
         this.flyAnim = null;
       }
     } else {
-      // Smooth damped interpolation (tighter during active pointer drag)
       const posFactor = 1 - Math.exp(-(this.dragMode === 'pan' ? 28 : 14) * dt);
       const rotFactor = 1 - Math.exp(-(this.dragMode === 'orbit' ? 26 : 13) * dt);
       const altFactor = 1 - Math.exp(-14 * dt);
 
-      this.currX = lerp(this.currX, this.goalX, posFactor);
-      this.currZ = clamp(lerp(this.currZ, this.goalZ, posFactor), PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
-      this.goalZ = clamp(this.goalZ, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
+      this.goalLat = clamp(this.goalLat, -MAX_TARGET_LAT, MAX_TARGET_LAT);
+      this.currLat = clamp(lerp(this.currLat, this.goalLat, posFactor), -MAX_TARGET_LAT, MAX_TARGET_LAT);
+      this.currLon = lerp(this.currLon, this.goalLon, posFactor);
 
-      // Log-space altitude damping feels uniform across 2,200x zoom range
       const currLog = Math.log(Math.max(this.currAlt, MIN_ALT));
       const goalLog = Math.log(Math.max(this.goalAlt, MIN_ALT));
       this.currAlt = clamp(Math.exp(lerp(currLog, goalLog, altFactor)), MIN_ALT, MAX_ALT);
@@ -833,25 +992,24 @@ export class EarthScene {
       this.currYawDeg = lerp(this.currYawDeg, this.goalYawDeg, rotFactor);
     }
 
-    // Seamless horizontal world wrap in [-HALF_WORLD, HALF_WORLD]
-    while (this.currX > HALF_WORLD) {
-      this.currX -= WORLD_SIZE;
-      this.goalX -= WORLD_SIZE;
+    // Seamless 360° longitude wrap across ±180° dateline
+    while (this.currLon > 180) {
+      this.currLon -= 360;
+      this.goalLon -= 360;
       if (this.flyAnim) {
-        this.flyAnim.startX -= WORLD_SIZE;
-        this.flyAnim.endX -= WORLD_SIZE;
+        this.flyAnim.startLon -= 360;
+        this.flyAnim.endLon -= 360;
       }
     }
-    while (this.currX < -HALF_WORLD) {
-      this.currX += WORLD_SIZE;
-      this.goalX += WORLD_SIZE;
+    while (this.currLon < -180) {
+      this.currLon += 360;
+      this.goalLon += 360;
       if (this.flyAnim) {
-        this.flyAnim.startX += WORLD_SIZE;
-        this.flyAnim.endX += WORLD_SIZE;
+        this.flyAnim.startLon += 360;
+        this.flyAnim.endLon += 360;
       }
     }
 
-    // Keep yaw angles bounded cleanly when idle
     if (!this.flyAnim && Math.abs(this.currYawDeg - this.goalYawDeg) < 0.01) {
       const normalized = normalizeAngleDeg(this.currYawDeg);
       this.currYawDeg = normalized;
@@ -860,33 +1018,67 @@ export class EarthScene {
   }
 
   private applyCameraTransform(): void {
-    const pitchRad = (this.currPitchDeg * Math.PI) / 180;
-    const yawRad = (this.currYawDeg * Math.PI) / 180;
+    const enu = getENUFrame(this.currLat, this.currLon);
+    const effPitchDeg = this.getEffectivePitchDeg(this.currPitchDeg, this.currAlt);
+    const pitchRad = effPitchDeg * DEG_TO_RAD;
+    const yawRad = this.currYawDeg * DEG_TO_RAD;
 
-    const horizDist = this.currAlt * Math.cos(pitchRad);
-    const vertOffset = this.currAlt * Math.sin(pitchRad);
+    const cosYaw = Math.cos(yawRad);
+    const sinYaw = Math.sin(yawRad);
+    const cosPitch = Math.cos(pitchRad);
+    const sinPitch = Math.sin(pitchRad);
 
-    const camX = this.currX + horizDist * Math.sin(yawRad);
-    const camZ = this.currZ + horizDist * Math.cos(yawRad);
-    let camY = this.currTargetY + vertOffset;
+    // Local ground surface target P on sphere
+    const groundR = GLOBE_RADIUS + this.currTargetElevY;
+    const px = enu.up.x * groundR;
+    const py = enu.up.y * groundR;
+    const pz = enu.up.z * groundR;
 
-    // Prevent camera from ever clipping inside high mountain ridges behind the target
+    // Local tangent forward direction: fwd = north * cos(yaw) + east * sin(yaw)
+    const fwdX = enu.north.x * cosYaw + enu.east.x * sinYaw;
+    const fwdY = enu.north.y * cosYaw + enu.east.y * sinYaw;
+    const fwdZ = enu.north.z * cosYaw + enu.east.z * sinYaw;
+
+    // Camera position: P + up * (alt * sin(pitch)) - fwd * (alt * cos(pitch))
+    const upDist = this.currAlt * sinPitch;
+    const backDist = this.currAlt * cosPitch;
+    let camX = px + enu.up.x * upDist - fwdX * backDist;
+    let camY = py + enu.up.y * upDist - fwdY * backDist;
+    let camZ = pz + enu.up.z * upDist - fwdZ * backDist;
+
+    // Prevent camera from ever clipping inside steep mountain ridges behind the target
     if (this.store) {
-      const camUV = worldXZToMercatorUV(camX, camZ);
+      const camGeo = spherePosToLonLat(camX, camY, camZ);
+      const camUV = lonLatToMercatorUV(camGeo.lon, camGeo.lat);
       const camGroundElev = this.store.sampleElevationMeters(camUV.u, camUV.v).elev;
-      const camGroundY = elevationToWorldY(camGroundElev, this.currentHeightScale);
-      const minClearance = Math.max(0.014, this.currAlt * 0.08);
-      if (camY < camGroundY + minClearance) {
-        camY = camGroundY + minClearance;
+      const minCamR =
+        GLOBE_RADIUS +
+        elevationToWorldY(camGroundElev, this.currentHeightScale) +
+        Math.max(0.014, this.currAlt * 0.06);
+      if (camGeo.radius < minCamR && camGeo.radius > 1e-6) {
+        const push = minCamR / camGeo.radius;
+        camX *= push;
+        camY *= push;
+        camZ *= push;
       }
     }
 
-    this.camera.position.set(camX, camY, camZ);
-    this.camera.lookAt(this.currX, this.currTargetY, this.currZ);
+    // Exact gimbal-lock-free camera up perpendicular to view ray from 22° all the way to 90°
+    const camUpX = enu.up.x * cosPitch + fwdX * sinPitch;
+    const camUpY = enu.up.y * cosPitch + fwdY * sinPitch;
+    const camUpZ = enu.up.z * cosPitch + fwdZ * sinPitch;
 
-    // Dynamic near / far clip planes prevent z-fighting at 关隘 canyon zoom and horizon clipping at orbit
-    const desiredNear = clamp(this.currAlt * 0.012, 0.0005, 1.0);
-    const desiredFar = Math.max(this.currAlt * 18.0, 28.0);
+    this.camera.position.set(camX, camY, camZ);
+    this.camera.up.set(camUpX, camUpY, camUpZ).normalize();
+    this.camera.lookAt(px, py, pz);
+
+    // Dynamic near / far clip planes: razor-sharp at Z11 canyons, full globe + starfield (r=520) in orbit
+    const desiredNear = clamp(this.currAlt * 0.008, 0.0005, 2.0);
+    const starSpaceBlend = smoothstep(8.0, 35.0, this.currAlt);
+    const localFar = Math.max(this.currAlt * 14.0 + 28.0, 40.0);
+    const orbitalFar = Math.max(this.currAlt * 6.0 + 700.0, 860.0);
+    const desiredFar = lerp(localFar, orbitalFar, starSpaceBlend);
+
     if (
       Math.abs(desiredNear - this.camera.near) > desiredNear * 0.005 ||
       Math.abs(desiredFar - this.camera.far) > desiredFar * 0.005
@@ -902,67 +1094,78 @@ export class EarthScene {
   private cancelFlyTo(): void {
     if (!this.flyAnim) return;
     this.flyAnim = null;
-    this.goalX = this.currX;
-    this.goalZ = this.currZ;
+    this.goalLat = this.currLat;
+    this.goalLon = this.currLon;
     this.goalAlt = this.currAlt;
     this.goalPitchDeg = this.currPitchDeg;
     this.goalYawDeg = this.currYawDeg;
   }
 
   private updateSunDirection(): void {
-    // Compass azimuth: 0°=North(-Z), 90°=East(+X), 180°=South(+Z), 270°=West(-X), 315°=Northwest
-    const azRad = (this.sunAzimuthDeg * Math.PI) / 180;
-    const elRad = (38 * Math.PI) / 180;
+    // Compute directional sunlight in target's local ENU frame so every continent is vividly lit
+    // from the chosen cartographic azimuth (default 315° NW) while globe limbs show natural terminator shading.
+    const enu = getENUFrame(this.currLat, this.currLon);
+    const azRad = this.sunAzimuthDeg * DEG_TO_RAD;
+    const orbitalT = smoothstep(18.0, 120.0, this.currAlt);
+    const elRad = lerp(38.0, 48.0, orbitalT) * DEG_TO_RAD;
     const cosEl = Math.cos(elRad);
-    const sx = Math.sin(azRad) * cosEl;
-    const sy = Math.sin(elRad);
-    const sz = -Math.cos(azRad) * cosEl;
+    const sinEl = Math.sin(elRad);
+    const eastW = Math.sin(azRad) * cosEl;
+    const northW = Math.cos(azRad) * cosEl;
+
+    const sx = enu.east.x * eastW + enu.north.x * northW + enu.up.x * sinEl;
+    const sy = enu.east.y * eastW + enu.north.y * northW + enu.up.y * sinEl;
+    const sz = enu.east.z * eastW + enu.north.z * northW + enu.up.z * sinEl;
+
     this.renderSettings.sunDir.set(sx, sy, sz).normalize();
-    this.sunLight.position.set(sx * 100, sy * 100, sz * 100);
+    this.sunLight.position.copy(this.renderSettings.sunDir).multiplyScalar(320);
+    // Align hemisphere sky-up with target's local sphere normal so fortresses are evenly lit at every latitude
+    this.hemiLight.position.set(enu.up.x * 200, enu.up.y * 200, enu.up.z * 200);
   }
 
   private updateAtmosphereColors(): void {
+    // Smooth orbital ascent transition: sunlit alpine sky at canyon zoom -> deep cosmic space in orbit
     const tAlt = clamp(
-      (Math.log2(Math.max(this.currAlt, 0.5)) - Math.log2(0.5)) /
-        (Math.log2(95) - Math.log2(0.5)),
+      (Math.log2(Math.max(this.currAlt, 0.7)) - Math.log2(0.7)) /
+        (Math.log2(52.0) - Math.log2(0.7)),
       0,
       1
     );
 
     if (this.mapMode === 'natural') {
       if (tAlt < 0.55) {
-        this.bgColor.copy(this.fogLowNatural).lerp(this.fogMidNatural, tAlt / 0.55);
+        this.bgColor.copy(this.fogCanyonNatural).lerp(this.fogRegionalNatural, tAlt / 0.55);
       } else {
-        this.bgColor.copy(this.fogMidNatural).lerp(this.fogHighNatural, (tAlt - 0.55) / 0.45);
+        this.bgColor.copy(this.fogRegionalNatural).lerp(this.fogSpace, (tAlt - 0.55) / 0.45);
       }
     } else {
-      this.bgColor.copy(this.fogLowOverlay).lerp(this.fogHighOverlay, tAlt);
+      this.bgColor.copy(this.fogLowOverlay).lerp(this.fogSpace, tAlt);
     }
 
     this.renderSettings.fogColor.copy(this.bgColor);
   }
 
   private computeHexSpacingWorld(altitude: number): number {
+    // World units at equator on GLOBE_RADIUS = 63.71 (1 unit = 100 km -> hexSpacingKm = world * 100 * cos(lat))
     switch (this.hexScale) {
       case 'strategic':
-        return 1.6;
+        return 2.4;
       case 'operational':
-        return 0.45;
+        return 0.72;
       case 'tactical':
-        return 0.12;
+        return 0.18;
       case 'auto':
       default: {
-        // Clean powers of 2 adapting seamlessly from ~2km canyon tactical hexes up to ~500km theater hexes
-        const raw = altitude * 0.072;
-        const exp = clamp(Math.round(Math.log2(Math.max(raw, 0.001))), -6, 2);
+        const raw = altitude * 0.085;
+        const exp = clamp(Math.round(Math.log2(Math.max(raw, 0.001))), -5, 3);
         return Math.pow(2, exp);
       }
     }
   }
 
-  // ==================== EXACT 3D TERRAIN RAY-MARCHING PICKER ====================
+  // ==================== EXACT 3D SPHERE TERRAIN RAY-MARCHING PICKER ====================
 
-  private pickTerrainAtClient(clientX: number, clientY: number): { x: number; y: number; z: number } | null {
+  private pickSphereTerrainAtClient(clientX: number, clientY: number): SpherePickResult | null {
     if (!this.renderer || !this.store) return null;
 
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -978,49 +1181,51 @@ export class EarthScene {
     const origin = this.raycaster.ray.origin;
     const dir = this.raycaster.ray.direction;
 
-    const yMin = 0;
-    const yMax = Math.max(9200 * this.currentHeightScale, 0.02);
+    const rMin = GLOBE_RADIUS;
+    const rMax = GLOBE_RADIUS + Math.max(9200 * this.currentHeightScale, 0.02);
 
-    let tStart: number;
-    let tEnd: number;
-    let hitsOceanPlane = false;
-
-    if (Math.abs(dir.y) < 1e-6) {
-      if (origin.y < yMin || origin.y > yMax) return null;
-      tStart = 0.0001;
-      tEnd = Math.min(this.camera.far, this.currAlt * 8.0);
-    } else {
-      const tTop = (yMax - origin.y) / dir.y;
-      const tBottom = (yMin - origin.y) / dir.y;
-      const tEnter = Math.min(tTop, tBottom);
-      const tExit = Math.max(tTop, tBottom);
-      if (tExit <= 0) return null;
-      tStart = Math.max(0.0001, tEnter);
-      tEnd = Math.min(tExit, this.camera.far, tStart + this.currAlt * 7.5);
-      hitsOceanPlane = dir.y < 0 && tBottom <= tEnd && tBottom >= tStart;
+    const outer = intersectRaySphere(origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, rMax);
+    if (!outer.hit || outer.t1 <= 0) {
+      return null;
     }
 
+    const tStart = Math.max(0.0001, outer.t0);
+    const inner = intersectRaySphere(origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, rMin);
+
+    let tEnd: number;
+    let hitsSeaSphere = false;
+    if (inner.hit && inner.t0 > 0) {
+      tEnd = Math.min(inner.t0, this.camera.far);
+      hitsSeaSphere = inner.t0 <= this.camera.far && inner.t0 >= tStart;
+    } else {
+      tEnd = Math.min(outer.t1, this.camera.far);
+    }
+
+    tEnd = Math.min(tEnd, tStart + Math.max(this.currAlt * 10.0, GLOBE_RADIUS * 2.5));
     if (tStart >= tEnd) return null;
 
-    const sampleY = (wx: number, wz: number): number => {
-      const uv = worldXZToMercatorUV(wx, wz);
+    const sampleAtT = (t: number) => {
+      const px = origin.x + dir.x * t;
+      const py = origin.y + dir.y * t;
+      const pz = origin.z + dir.z * t;
+      const geo = spherePosToLonLat(px, py, pz);
+      const uv = lonLatToMercatorUV(geo.lon, geo.lat);
       const elev = this.store!.sampleElevationMeters(uv.u, uv.v).elev;
-      return elevationToWorldY(elev, this.currentHeightScale);
+      const surfaceR = GLOBE_RADIUS + elevationToWorldY(elev, this.currentHeightScale);
+      return { px, py, pz, lat: geo.lat, lon: geo.lon, radius: geo.radius, surfaceR, u: uv.u, v: uv.v };
     };
 
-    const isInPlayableZ = (wz: number): boolean => {
-      const v = (wz + HALF_WORLD) / WORLD_SIZE;
-      return v >= PICK_V_MIN && v <= PICK_V_MAX;
-    };
-
-    // Check entry point directly in case camera is very close to a ridge
-    const startX = origin.x + dir.x * tStart;
-    const startY = origin.y + dir.y * tStart;
-    const startZ = origin.z + dir.z * tStart;
-    const startH = sampleY(startX, startZ);
-    if (startY <= startH) {
-      if (!isInPlayableZ(startZ)) return null;
-      return { x: startX, y: startH, z: startZ };
+    const startSample = sampleAtT(tStart);
+    if (startSample.radius <= startSample.surfaceR) {
+      return {
+        lat: startSample.lat,
+        lon: startSample.lon,
+        u: startSample.u,
+        v: startSample.v,
+        x: startSample.px,
+        y: startSample.py,
+        z: startSample.pz,
+      };
     }
 
     const step = (tEnd - tStart) / RAYMARCH_STEPS;
@@ -1028,43 +1233,44 @@ export class EarthScene {
 
     for (let i = 1; i <= RAYMARCH_STEPS; i++) {
       const t = tStart + step * i;
-      const px = origin.x + dir.x * t;
-      const py = origin.y + dir.y * t;
-      const pz = origin.z + dir.z * t;
-      const h = sampleY(px, pz);
-
-      if (py <= h) {
-        // Binary refinement across [prevT, t]
+      const s = sampleAtT(t);
+      if (s.radius <= s.surfaceR) {
         let lo = prevT;
         let hi = t;
         for (let b = 0; b < RAYMARCH_REFINE_STEPS; b++) {
           const mid = 0.5 * (lo + hi);
-          const mx = origin.x + dir.x * mid;
-          const my = origin.y + dir.y * mid;
-          const mz = origin.z + dir.z * mid;
-          if (my <= sampleY(mx, mz)) {
+          const ms = sampleAtT(mid);
+          if (ms.radius <= ms.surfaceR) {
             hi = mid;
           } else {
             lo = mid;
           }
         }
-        const hitT = 0.5 * (lo + hi);
-        const hx = origin.x + dir.x * hitT;
-        const hz = origin.z + dir.z * hitT;
-        if (!isInPlayableZ(hz)) return null;
-        return { x: hx, y: sampleY(hx, hz), z: hz };
+        const hit = sampleAtT(0.5 * (lo + hi));
+        return {
+          lat: hit.lat,
+          lon: hit.lon,
+          u: hit.u,
+          v: hit.v,
+          x: hit.px,
+          y: hit.py,
+          z: hit.pz,
+        };
       }
-
       prevT = t;
     }
 
-    // Fallback: ray reached ocean plane y=0 cleanly without intersecting elevated land
-    if (hitsOceanPlane) {
-      const hx = origin.x + dir.x * tEnd;
-      const hz = origin.z + dir.z * tEnd;
-      if (isInPlayableZ(hz)) {
-        return { x: hx, y: 0, z: hz };
-      }
+    if (hitsSeaSphere) {
+      const sea = sampleAtT(tEnd);
+      return {
+        lat: sea.lat,
+        lon: sea.lon,
+        u: sea.u,
+        v: sea.v,
+        x: sea.px,
+        y: sea.py,
+        z: sea.pz,
+      };
     }
 
     return null;
@@ -1072,37 +1278,204 @@ export class EarthScene {
 
   private sampleHoverAtPointer(): void {
     if (!this.store) return;
-    const hit = this.pickTerrainAtClient(this.pointerClientX, this.pointerClientY);
+    const hit = this.pickSphereTerrainAtClient(this.pointerClientX, this.pointerClientY);
     if (!hit) {
-      if (this.hoverCanonicalXZ !== null) {
-        this.hoverCanonicalXZ = null;
+      if (this.hoverLocation !== null) {
+        this.hoverLocation = null;
         this.callbacks.onHoverTerrain?.(null);
       }
       return;
     }
 
-    const canonicalX = wrapWorldX(hit.x);
-    const canonicalZ = clamp(hit.z, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
-    this.hoverCanonicalXZ = { x: canonicalX, z: canonicalZ };
-    const info = this.store.sampleTerrainInfo(canonicalX, canonicalZ);
+    this.hoverLocation = { lat: hit.lat, lon: hit.lon, u: hit.u, v: hit.v };
+    const info = this.store.sampleTerrainInfoLatLon(hit.lat, hit.lon);
     this.callbacks.onHoverTerrain?.(info);
   }
 
   private refreshSelectionIfDemUpgraded(): void {
-    if (!this.store || !this.selectedCanonicalXZ) return;
-    const uv = worldXZToMercatorUV(this.selectedCanonicalXZ.x, this.selectedCanonicalXZ.z);
-    const sample = this.store.sampleElevationMeters(uv.u, uv.v);
+    if (!this.store || !this.selectedLocation) return;
+    const sample = this.store.sampleElevationMeters(this.selectedLocation.u, this.selectedLocation.v);
     if (sample.zoom !== this.selectedLastDemZoom) {
-      const info = this.store.sampleTerrainInfo(
-        this.selectedCanonicalXZ.x,
-        this.selectedCanonicalXZ.z
+      const info = this.store.sampleTerrainInfoLatLon(
+        this.selectedLocation.lat,
+        this.selectedLocation.lon
       );
       this.selectedLastDemZoom = info.demZoom;
       this.callbacks.onSelectTerrain?.(info);
     }
   }
 
-  // ==================== 3D RECON PASS BEACONS ====================
+  // ==================== 3D SCULPTURAL 关隘 FORTRESS GATES & RECON BEACONS ====================
+
+  private createFortressStructure(
+    stoneMat: THREE.Material,
+    roofMat: THREE.Material
+  ): THREE.Group {
+    const group = new THREE.Group();
+    group.frustumCulled = false;
+
+    // Left & right flanking stone bastion wings framing the pass road arch
+    const leftWing = new THREE.Mesh(this.fortWingGeo, stoneMat);
+    leftWing.position.set(-0.33, 0.18, 0);
+    leftWing.renderOrder = 10;
+
+    const rightWing = new THREE.Mesh(this.fortWingGeo, stoneMat);
+    rightWing.position.set(0.33, 0.18, 0);
+    rightWing.renderOrder = 10;
+
+    // Overhead gatehouse lintel arch spanning the mountain road
+    const lintel = new THREE.Mesh(this.fortLintelGeo, stoneMat);
+    lintel.position.set(0, 0.31, 0);
+    lintel.renderOrder = 10;
+
+    // Crenellated wall walk parapet
+    const parapet = new THREE.Mesh(this.fortParapetGeo, stoneMat);
+    parapet.position.set(0, 0.43, 0);
+    parapet.renderOrder = 10;
+
+    // Twin corner watchtowers
+    const leftTower = new THREE.Mesh(this.fortTowerGeo, stoneMat);
+    leftTower.position.set(-0.35, 0.56, 0);
+    leftTower.renderOrder = 10;
+
+    const rightTower = new THREE.Mesh(this.fortTowerGeo, stoneMat);
+    rightTower.position.set(0.35, 0.56, 0);
+    rightTower.renderOrder = 10;
+
+    // Swept antique-bronze watchtower & central gatehouse roofs
+    const leftRoof = new THREE.Mesh(this.fortRoofGeo, roofMat);
+    leftRoof.position.set(-0.35, 0.86, 0);
+    leftRoof.renderOrder = 11;
+
+    const rightRoof = new THREE.Mesh(this.fortRoofGeo, roofMat);
+    rightRoof.position.set(0.35, 0.86, 0);
+    rightRoof.renderOrder = 11;
+
+    const centerRoof = new THREE.Mesh(this.fortCenterRoofGeo, roofMat);
+    centerRoof.position.set(0, 0.56, 0);
+    centerRoof.renderOrder = 11;
+
+    group.add(
+      leftWing,
+      rightWing,
+      lintel,
+      parapet,
+      leftTower,
+      rightTower,
+      leftRoof,
+      rightRoof,
+      centerRoof
+    );
+
+    return group;
+  }
+
+  private buildPassFortresses(): void {
+    let passIdx = 0;
+    for (let i = 0; i < this.landmarkEntries.length; i++) {
+      const entry = this.landmarkEntries[i];
+      if (!entry.isPassFortress) continue;
+
+      const group = this.createFortressStructure(this.fortStoneMat, this.fortRoofMat);
+      group.quaternion.copy(entry.orientation);
+
+      const ring = new THREE.Mesh(this.fortBaseRingGeo, this.fortPassRingMat);
+      ring.position.y = 0.03;
+      ring.renderOrder = 9;
+
+      const spire = new THREE.Mesh(this.fortSpireGeo, this.fortPassSpireMat);
+      spire.position.y = 0.62;
+      spire.renderOrder = 11;
+
+      const gem = new THREE.Mesh(this.fortGemGeo, this.fortPassGemMat);
+      gem.position.y = 1.44;
+      gem.renderOrder = 12;
+
+      group.add(ring, spire, gem);
+      group.visible = false;
+      this.passFortressGroup.add(group);
+
+      const fort: PassFortressEntry = {
+        landmarkIndex: i,
+        landmark: entry.landmark,
+        u: entry.u,
+        v: entry.v,
+        normal: entry.normal,
+        group,
+        gem,
+        ring,
+        phase: passIdx * 0.9,
+        lastScale: 0.05,
+        visible: false,
+      };
+      this.passFortresses.push(fort);
+      this.passFortressByLandmarkIndex.set(i, fort);
+      passIdx++;
+    }
+  }
+
+  private sampleClearedRadius(u: number, v: number): number {
+    if (!this.store) return GLOBE_RADIUS;
+    const ringOffsetUV = clamp(this.currAlt * 0.00008, 0.00003, 0.0006);
+    const centerElev = this.store.sampleElevationMeters(u, v).elev;
+    const nearElev = Math.max(
+      centerElev,
+      this.store.sampleElevationMeters(wrapUnit(u + ringOffsetUV), v).elev,
+      this.store.sampleElevationMeters(wrapUnit(u - ringOffsetUV), v).elev,
+      this.store.sampleElevationMeters(u, clamp(v + ringOffsetUV, 0.001, 0.999)).elev,
+      this.store.sampleElevationMeters(u, clamp(v - ringOffsetUV, 0.001, 0.999)).elev
+    );
+    return GLOBE_RADIUS + elevationToWorldY(lerp(centerElev, nearElev, 0.6), this.currentHeightScale);
+  }
+
+  private updatePassFortresses(timeSec: number): void {
+    if (!this.store) return;
+
+    this.passFortressGroup.visible = this.showPasses;
+    if (!this.showPasses) {
+      for (let i = 0; i < this.passFortresses.length; i++) {
+        this.passFortresses[i].visible = false;
+      }
+      return;
+    }
+
+    const camR = this.camera.position.length();
+    this.tmpCamDir.copy(this.camera.position).divideScalar(Math.max(camR, 1e-6));
+    const cosHorizon = GLOBE_RADIUS / Math.max(camR, GLOBE_RADIUS + 0.001);
+    const minDot = Math.max(-0.02, cosHorizon - 0.04);
+
+    for (let i = 0; i < this.passFortresses.length; i++) {
+      const fort = this.passFortresses[i];
+      const maxFortAlt = Math.min(fort.landmark.maxAlt * 1.15, 58.0);
+      const visibleByAlt = this.currAlt <= maxFortAlt;
+      const onFrontHemisphere = fort.normal.dot(this.tmpCamDir) >= minDot;
+
+      if (!visibleByAlt || !onFrontHemisphere) {
+        fort.group.visible = false;
+        fort.visible = false;
+        continue;
+      }
+
+      const surfaceR = this.sampleClearedRadius(fort.u, fort.v);
+      this.tmpVec3.copy(fort.normal).multiplyScalar(surfaceR);
+      const dist = this.camera.position.distanceTo(this.tmpVec3);
+
+      // Smoothly shrink in as you descend past maxFortAlt so fortresses never pop abruptly
+      const altFade = 1 - smoothstep(maxFortAlt * 0.72, maxFortAlt, this.currAlt);
+      const baseScale = clamp(dist * 0.022, 0.012, 0.95) * Math.max(0.2, altFade);
+
+      fort.group.position.copy(fort.normal).multiplyScalar(surfaceR + baseScale * 0.04);
+      fort.group.scale.setScalar(baseScale);
+      fort.group.visible = true;
+      fort.visible = true;
+      fort.lastScale = baseScale;
+
+      fort.gem.rotation.y = timeSec * 1.15 + fort.phase;
+      fort.gem.position.y = 1.44 + Math.sin(timeSec * 2.1 + fort.phase) * 0.06;
+      const ringPulse = 1.0 + 0.14 * ((Math.sin(timeSec * 1.8 + fort.phase) + 1) * 0.5);
+      fort.ring.scale.setScalar(ringPulse);
+    }
+  }
 
   private clearBeacons(): void {
     for (const entry of this.beaconEntries) {
@@ -1116,23 +1489,26 @@ export class EarthScene {
     this.clearBeacons();
 
     this.beaconEntries = this.reconPins.map((pin, idx) => {
-      const xz = lonLatToWorldXZ(pin.lon, pin.lat);
-      const canonicalX = wrapWorldX(xz.x);
-      const canonicalZ = clamp(xz.z, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
-      const uv = worldXZToMercatorUV(canonicalX, canonicalZ);
+      const uv = lonLatToMercatorUV(pin.lon, pin.lat);
+      const n = sphereNormal(pin.lat, pin.lon);
+      const normal = new THREE.Vector3(n.x, n.y, n.z);
 
-      const group = new THREE.Group();
-      group.frustumCulled = false;
+      const group = this.createFortressStructure(
+        this.fortGoldStoneMat,
+        this.fortGoldRoofMat
+      );
+      group.quaternion.copy(buildSurfaceQuaternion(pin.lat, pin.lon, 0));
 
-      const baseRing = new THREE.Mesh(this.beaconRingGeo, this.beaconRingMat);
-      baseRing.position.y = 0.02;
+      const baseRing = new THREE.Mesh(this.fortBaseRingGeo, this.beaconRingMat);
+      baseRing.position.y = 0.03;
       baseRing.renderOrder = 10;
 
-      const pulseRing = new THREE.Mesh(this.beaconPulseGeo, this.beaconPulseMat);
-      pulseRing.position.y = 0.025;
+      const pulseRing = new THREE.Mesh(this.fortPulseRingGeo, this.beaconPulseMat);
+      pulseRing.position.y = 0.035;
       pulseRing.renderOrder = 10;
 
       const pillar = new THREE.Mesh(this.beaconPillarGeo, this.beaconPillarMat);
+      pillar.position.y = 0.56;
       pillar.renderOrder = 11;
 
       const diamondMat =
@@ -1142,7 +1518,7 @@ export class EarthScene {
             ? this.beaconDiamondMatA
             : this.beaconDiamondMatDefault;
       const diamond = new THREE.Mesh(this.beaconDiamondGeo, diamondMat);
-      diamond.position.y = 1.92;
+      diamond.position.y = 2.34;
       diamond.renderOrder = 12;
 
       group.add(baseRing, pulseRing, pillar, diamond);
@@ -1150,10 +1526,9 @@ export class EarthScene {
 
       return {
         pin,
-        canonicalX,
-        canonicalZ,
         u: uv.u,
         v: uv.v,
+        normal,
         group,
         diamond,
         pulseRing,
@@ -1174,41 +1549,37 @@ export class EarthScene {
   private updateBeacons(timeSec: number): void {
     if (!this.store || this.beaconEntries.length === 0) return;
 
-    const ringOffsetUV = clamp(this.currAlt * 0.0001, 0.00004, 0.0008);
+    const camR = this.camera.position.length();
+    this.tmpCamDir.copy(this.camera.position).divideScalar(Math.max(camR, 1e-6));
+    const cosHorizon = GLOBE_RADIUS / Math.max(camR, GLOBE_RADIUS + 0.001);
+    const minDot = Math.max(-0.02, cosHorizon - 0.04);
 
     for (let i = 0; i < this.beaconEntries.length; i++) {
       const entry = this.beaconEntries[i];
-      const wx = nearestWrappedX(entry.canonicalX, this.currX);
-      const centerElev = this.store.sampleElevationMeters(entry.u, entry.v).elev;
-      // Sample immediate surroundings so beacon base clears steep ridge micro-relief
-      const nearElev = Math.max(
-        centerElev,
-        this.store.sampleElevationMeters(wrapUnit(entry.u + ringOffsetUV), entry.v).elev,
-        this.store.sampleElevationMeters(wrapUnit(entry.u - ringOffsetUV), entry.v).elev,
-        this.store.sampleElevationMeters(entry.u, clamp(entry.v + ringOffsetUV, 0.001, 0.999)).elev,
-        this.store.sampleElevationMeters(entry.u, clamp(entry.v - ringOffsetUV, 0.001, 0.999)).elev
-      );
-      const groundY = elevationToWorldY(
-        lerp(centerElev, nearElev, 0.65),
-        this.currentHeightScale
-      );
+      if (entry.normal.dot(this.tmpCamDir) < minDot) {
+        entry.group.visible = false;
+        continue;
+      }
 
-      entry.group.position.set(wx, groundY, entry.canonicalZ);
-      const dist = this.camera.position.distanceTo(entry.group.position);
-      const scale = clamp(dist * 0.044, 0.012, 3.0);
-      entry.group.position.y = groundY + scale * 0.1;
+      const surfaceR = this.sampleClearedRadius(entry.u, entry.v);
+      this.tmpVec3.copy(entry.normal).multiplyScalar(surfaceR);
+      const dist = this.camera.position.distanceTo(this.tmpVec3);
+      const scale = clamp(dist * 0.032, 0.015, 2.2);
+
+      entry.group.position.copy(entry.normal).multiplyScalar(surfaceR + scale * 0.06);
       entry.group.scale.setScalar(scale);
+      entry.group.visible = true;
       entry.lastScale = scale;
 
-      entry.diamond.rotation.y = timeSec * 1.35 + entry.phase;
-      entry.diamond.position.y = 1.92 + Math.sin(timeSec * 2.5 + entry.phase) * 0.1;
+      entry.diamond.rotation.y = timeSec * 1.4 + entry.phase;
+      entry.diamond.position.y = 2.34 + Math.sin(timeSec * 2.5 + entry.phase) * 0.1;
 
-      const pulse = 1.0 + 0.35 * ((Math.sin(timeSec * 2.2 + entry.phase) + 1) * 0.5);
+      const pulse = 1.0 + 0.32 * ((Math.sin(timeSec * 2.2 + entry.phase) + 1) * 0.5);
       entry.pulseRing.scale.setScalar(pulse);
     }
   }
 
-  // ==================== 60FPS SCREEN-SPACE LABEL PROJECTION ====================
+  // ==================== 60FPS HORIZON-OCCLUDED SCREEN-SPACE LABEL PROJECTION ====================
 
   private computeHudSafeZoneFade(sx: number, sy: number, height: number): number {
     if (sy <= HUD_TOP_CULL_Y || sy >= height - HUD_BOTTOM_CULL_MARGIN) {
@@ -1236,19 +1607,32 @@ export class EarthScene {
     const height = this.viewportHeight;
     this.camera.getWorldDirection(this.tmpCamForward);
 
+    const camR = this.camera.position.length();
+    this.tmpCamDir.copy(this.camera.position).divideScalar(Math.max(camR, 1e-6));
+    const cosHorizon = GLOBE_RADIUS / Math.max(camR, GLOBE_RADIUS + 0.001);
+    const minHorizonDot = Math.max(-0.02, cosHorizon - 0.025);
+    const applyLimbFade = this.currAlt >= 15.0;
+    const limbFadeEnd = Math.min(0.985, minHorizonDot + 0.08);
+
     this.placedLabelBoxes.length = 0;
     this.landmarkCandidates.length = 0;
 
-    // 1. Project user Recon Pins first (highest display priority) above their 3D beacon crystal tip
+    // 1. Project user Recon Pins first (highest priority) above their golden fortress crystal tip
     for (let i = 0; i < this.beaconEntries.length; i++) {
       const entry = this.beaconEntries[i];
       const out = this.projectedPins[i];
 
-      const wx = entry.group.position.x;
-      const wy = entry.group.position.y + entry.lastScale * 2.38;
-      const wz = entry.group.position.z;
+      const hemiDot = entry.normal.dot(this.tmpCamDir);
+      if (!entry.group.visible || hemiDot < minHorizonDot) {
+        out.visible = false;
+        out.opacity = 0;
+        continue;
+      }
 
-      this.tmpVec3.set(wx, wy, wz);
+      const limbFade = applyLimbFade ? smoothstep(minHorizonDot, limbFadeEnd, hemiDot) : 1.0;
+      this.tmpVec3
+        .copy(entry.group.position)
+        .addScaledVector(entry.normal, entry.lastScale * 2.85);
       this.tmpToPoint.subVectors(this.tmpVec3, this.camera.position);
 
       if (this.tmpToPoint.dot(this.tmpCamForward) <= 0) {
@@ -1273,7 +1657,8 @@ export class EarthScene {
       }
 
       const hudFade = this.computeHudSafeZoneFade(sx, sy, height);
-      if (hudFade < 0.03) {
+      const opacity = hudFade * limbFade;
+      if (opacity < 0.03) {
         out.visible = false;
         out.opacity = 0;
         continue;
@@ -1282,11 +1667,11 @@ export class EarthScene {
       out.x = sx;
       out.y = sy;
       out.visible = true;
-      out.opacity = hudFade;
+      out.opacity = opacity;
       this.placedLabelBoxes.push({ x: sx, y: sy });
     }
 
-    // 2. Project Earth landmarks & strategic passes into candidate list
+    // 2. Project Earth landmarks & strategic passes with strict horizon occlusion
     for (let i = 0; i < this.landmarkEntries.length; i++) {
       const entry = this.landmarkEntries[i];
       const out = this.projectedLandmarks[i];
@@ -1304,9 +1689,18 @@ export class EarthScene {
         continue;
       }
 
+      // Horizon backface culling — never project labels from the far side of Earth!
+      const hemiDot = entry.normal.dot(this.tmpCamDir);
+      if (hemiDot < minHorizonDot) {
+        out.visible = false;
+        out.opacity = 0;
+        continue;
+      }
+
       const fadeIn = smoothstep(lm.minAlt * 0.72, lm.minAlt * 1.05, this.currAlt);
       const fadeOut = 1 - smoothstep(lm.maxAlt * 0.82, lm.maxAlt * 1.25, this.currAlt);
-      let opacity = fadeIn * fadeOut;
+      const limbFade = applyLimbFade ? smoothstep(minHorizonDot, limbFadeEnd, hemiDot) : 1.0;
+      let opacity = fadeIn * fadeOut * limbFade;
 
       if (opacity < 0.02) {
         out.visible = false;
@@ -1314,32 +1708,38 @@ export class EarthScene {
         continue;
       }
 
-      const wx = nearestWrappedX(entry.canonicalX, this.currX);
-      const elev = this.store.sampleElevationMeters(entry.u, entry.v).elev;
-      const groundY = elevationToWorldY(elev, this.currentHeightScale);
-      const liftY =
-        entry.isPass || lm.category === 'mountain'
-          ? Math.min(this.currAlt * 0.014, 0.3)
-          : Math.min(this.currAlt * 0.008, 0.18);
+      const fort = this.passFortressByLandmarkIndex.get(i);
+      if (fort && fort.visible) {
+        this.tmpVec3
+          .copy(fort.group.position)
+          .addScaledVector(fort.normal, fort.lastScale * 1.85);
+      } else {
+        const elev = this.store.sampleElevationMeters(entry.u, entry.v).elev;
+        const radialLift =
+          entry.isPass || lm.category === 'mountain'
+            ? Math.min(this.currAlt * 0.014, 0.35)
+            : Math.min(this.currAlt * 0.008, 0.2);
+        const r = GLOBE_RADIUS + elevationToWorldY(elev, this.currentHeightScale) + radialLift;
+        this.tmpVec3.copy(entry.normal).multiplyScalar(r);
+      }
 
-      this.tmpVec3.set(wx, groundY + liftY, entry.canonicalZ);
       this.tmpToPoint.subVectors(this.tmpVec3, this.camera.position);
-
-      // Cull points behind camera plane
       if (this.tmpToPoint.dot(this.tmpCamForward) <= 0) {
         out.visible = false;
         out.opacity = 0;
         continue;
       }
 
-      // Softly fade labels jammed near the far horizon at low pitch angles
+      // Gently fade distant horizon clutter when tilted low on the tactical plane
       const dist = this.tmpToPoint.length();
-      const horizonFade = 1 - smoothstep(this.currAlt * 3.6, this.currAlt * 6.0, dist);
-      opacity *= horizonFade;
-      if (opacity < 0.02) {
-        out.visible = false;
-        out.opacity = 0;
-        continue;
+      if (this.currAlt < 45) {
+        const horizonFade = 1 - smoothstep(this.currAlt * 3.6, this.currAlt * 6.2, dist);
+        opacity *= horizonFade;
+        if (opacity < 0.02) {
+          out.visible = false;
+          out.opacity = 0;
+          continue;
+        }
       }
 
       this.tmpVec3.project(this.camera);
@@ -1351,7 +1751,12 @@ export class EarthScene {
 
       const sx = (this.tmpVec3.x * 0.5 + 0.5) * width;
       const sy = (-this.tmpVec3.y * 0.5 + 0.5) * height;
-      if (sx < 24 || sx > width - 24 || sy < HUD_TOP_CULL_Y || sy > height - HUD_BOTTOM_CULL_MARGIN) {
+      if (
+        sx < 24 ||
+        sx > width - 24 ||
+        sy < HUD_TOP_CULL_Y ||
+        sy > height - HUD_BOTTOM_CULL_MARGIN
+      ) {
         out.visible = false;
         out.opacity = 0;
         continue;
@@ -1410,17 +1815,19 @@ export class EarthScene {
     this.callbacks.onProjectLabels(this.projectedLandmarks, this.projectedPins);
   }
 
-  // ==================== TELEMETRY & MINIMAP VIEWPORT BOUNDS ====================
+  // ==================== TELEMETRY & SPHERICAL MINIMAP VIEWPORT BOUNDS ====================
 
   private emitTelemetry(): void {
     if (!this.callbacks.onTelemetry || !this.store) return;
 
     const cacheStats = this.store.getCacheStats();
-    const { lat: centerLat, lon: centerLon } = worldXZToLonLat(this.currX, this.currZ);
-    const metersPerWU = metersPerWorldUnitAtLat(centerLat);
+    const centerLat = this.currLat;
+    const centerLon = normalizeAngleDeg(this.currLon);
     const worldUnitsPerPx = (2 * this.currAlt * TAN_HALF_FOV) / Math.max(1, this.viewportHeight);
-    const scaleMetersPerPx = worldUnitsPerPx * metersPerWU;
-    const hexSpacingKm = (this.renderSettings.hexSpacingWorld * metersPerWU) / 1000;
+    // True 3D sphere has uniform metric scale everywhere (1 world unit = 100 km)
+    const scaleMetersPerPx = worldUnitsPerPx * METERS_PER_WORLD_UNIT;
+    const cosLat = Math.max(0.15, Math.cos(centerLat * DEG_TO_RAD));
+    const hexSpacingKm = this.renderSettings.hexSpacingWorld * 100 * cosLat;
     const viewportBounds = this.computeViewportBounds();
 
     this.callbacks.onTelemetry({
@@ -1430,7 +1837,7 @@ export class EarthScene {
       activeLoads: cacheStats.activeLoads,
       cachedTiles: cacheStats.cachedTiles,
       cameraAlt: this.currAlt,
-      cameraPitchDeg: this.currPitchDeg,
+      cameraPitchDeg: this.getEffectivePitchDeg(this.currPitchDeg, this.currAlt),
       cameraYawDeg: normalizeAngleDeg(this.currYawDeg),
       centerLat,
       centerLon,
@@ -1446,52 +1853,105 @@ export class EarthScene {
     vMin: number;
     vMax: number;
   } {
-    const sampleNdcCoords: [number, number][] = [
+    const sampleNdc: [number, number][] = [
       [-1, -1],
-      [1, -1],
-      [1, 1],
-      [-1, 1],
-      [0, 1],
       [0, -1],
+      [1, -1],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+      [-1, 1],
+      [-1, 0],
     ];
 
-    const maxProjDist = Math.min(this.camera.far, this.currAlt * 4.2);
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minZ = Infinity;
-    let maxZ = -Infinity;
+    const camR = this.camera.position.length();
+    this.tmpCamDir.copy(this.camera.position).divideScalar(Math.max(camR, 1e-6));
+    const horizonRad = Math.acos(clamp(GLOBE_RADIUS / Math.max(camR, GLOBE_RADIUS + 0.001), 0, 1));
+    const sinH = Math.sin(horizonRad);
+    const cosH = Math.cos(horizonRad);
 
-    for (let i = 0; i < sampleNdcCoords.length; i++) {
-      const [nx, ny] = sampleNdcCoords[i];
+    let minDLon = 0;
+    let maxDLon = 0;
+    let minV = Infinity;
+    let maxV = -Infinity;
+
+    for (let i = 0; i < sampleNdc.length; i++) {
+      const [nx, ny] = sampleNdc[i];
       this.tmpNdc.set(nx, ny);
       this.raycaster.setFromCamera(this.tmpNdc, this.camera);
       const origin = this.raycaster.ray.origin;
       const dir = this.raycaster.ray.direction;
 
+      const hit = intersectRaySphere(
+        origin.x,
+        origin.y,
+        origin.z,
+        dir.x,
+        dir.y,
+        dir.z,
+        GLOBE_RADIUS
+      );
+
       let px: number;
+      let py: number;
       let pz: number;
-      if (dir.y < -0.05) {
-        const t = clamp((this.currTargetY - origin.y) / dir.y, 0.001, maxProjDist);
-        px = origin.x + dir.x * t;
-        pz = origin.z + dir.z * t;
+
+      if (hit.hit && hit.t0 > 0) {
+        px = origin.x + dir.x * hit.t0;
+        py = origin.y + dir.y * hit.t0;
+        pz = origin.z + dir.z * hit.t0;
       } else {
-        const horizLen = Math.hypot(dir.x, dir.z) || 1;
-        px = origin.x + (dir.x / horizLen) * maxProjDist;
-        pz = origin.z + (dir.z / horizLen) * maxProjDist;
+        // Ray missed globe into starry space -> snap onto the Earth's geometric horizon limb in that direction
+        const tClosest = Math.max(0, -(origin.x * dir.x + origin.y * dir.y + origin.z * dir.z));
+        this.tmpVec3.set(
+          origin.x + dir.x * tClosest,
+          origin.y + dir.y * tClosest,
+          origin.z + dir.z * tClosest
+        );
+        // Project orthogonal to camDir
+        const proj = this.tmpVec3.dot(this.tmpCamDir);
+        this.tmpVec3B.copy(this.tmpVec3).addScaledVector(this.tmpCamDir, -proj);
+        const len = this.tmpVec3B.length();
+        if (len > 1e-6) {
+          this.tmpVec3B.divideScalar(len);
+        } else {
+          this.tmpVec3B.set(1, 0, 0);
+        }
+        px = (this.tmpCamDir.x * cosH + this.tmpVec3B.x * sinH) * GLOBE_RADIUS;
+        py = (this.tmpCamDir.y * cosH + this.tmpVec3B.y * sinH) * GLOBE_RADIUS;
+        pz = (this.tmpCamDir.z * cosH + this.tmpVec3B.z * sinH) * GLOBE_RADIUS;
       }
 
-      if (px < minX) minX = px;
-      if (px > maxX) maxX = px;
-      if (pz < minZ) minZ = pz;
-      if (pz > maxZ) maxZ = pz;
+      const geo = spherePosToLonLat(px, py, pz);
+      const uv = lonLatToMercatorUV(geo.lon, geo.lat);
+      if (uv.v < minV) minV = uv.v;
+      if (uv.v > maxV) maxV = uv.v;
+
+      // Avoid antipodal ±180° longitude jump when an orbital ray crosses over a pole
+      const crossesPoleAntipode = Math.abs(geo.lat) > 74 && Math.abs(this.currLat) < 62 && ny !== 0;
+      if (!crossesPoleAntipode) {
+        const dLon = shortestAngleDeltaDeg(this.currLon, geo.lon);
+        if (dLon < minDLon) minDLon = dLon;
+        if (dLon > maxDLon) maxDLon = dLon;
+      }
     }
 
-    const spanU = clamp((maxX - minX) / WORLD_SIZE, 0.001, 1.0);
-    const uMin = wrapUnit((minX + HALF_WORLD) / WORLD_SIZE);
+    // If either geographic pole sits inside the camera's visible spherical horizon, extend v to playable pole
+    const horizonDeg = horizonRad * RAD_TO_DEG;
+    if (this.currLat + horizonDeg >= 82 && this.currAlt > 40) {
+      minV = PLAYABLE_V_MIN;
+    }
+    if (this.currLat - horizonDeg <= -82 && this.currAlt > 40) {
+      maxV = PLAYABLE_V_MAX;
+    }
+
+    const spanU = clamp((maxDLon - minDLon) / 360, 0.002, 1.0);
+    const startLon = normalizeAngleDeg(this.currLon + minDLon);
+    const uMin = wrapUnit((startLon + 180) / 360);
     const uMax = uMin + spanU;
 
-    const vMin = clamp((minZ + HALF_WORLD) / WORLD_SIZE, PLAYABLE_V_MIN, PLAYABLE_V_MAX);
-    const vMax = clamp((maxZ + HALF_WORLD) / WORLD_SIZE, PLAYABLE_V_MIN, PLAYABLE_V_MAX);
+    const vMin = clamp(minV, PLAYABLE_V_MIN, PLAYABLE_V_MAX);
+    const vMax = clamp(maxV, PLAYABLE_V_MIN, PLAYABLE_V_MAX);
 
     return {
       uMin,
@@ -1602,6 +2062,23 @@ export class EarthScene {
     }
   };
 
+  private applyTangentPan(panRightWorld: number, panFwdWorld: number): void {
+    const yawRad = this.currYawDeg * DEG_TO_RAD;
+    const cosYaw = Math.cos(yawRad);
+    const sinYaw = Math.sin(yawRad);
+
+    // screenRight = east*cos(yaw) - north*sin(yaw); fwd = north*cos(yaw) + east*sin(yaw)
+    const eastWorld = panRightWorld * cosYaw + panFwdWorld * sinYaw;
+    const northWorld = -panRightWorld * sinYaw + panFwdWorld * cosYaw;
+
+    const dLatDeg = (northWorld / GLOBE_RADIUS) * RAD_TO_DEG;
+    const cosLat = Math.max(0.14, Math.cos(this.goalLat * DEG_TO_RAD));
+    const dLonDeg = (eastWorld / (GLOBE_RADIUS * cosLat)) * RAD_TO_DEG;
+
+    this.goalLat = clamp(this.goalLat + dLatDeg, -MAX_TARGET_LAT, MAX_TARGET_LAT);
+    this.goalLon += dLonDeg;
+  }
+
   private readonly onPointerMove = (e: PointerEvent): void => {
     if (!e.isPrimary) return;
 
@@ -1627,26 +2104,13 @@ export class EarthScene {
     }
 
     if (this.dragMode === 'pan') {
-      const pitchRad = (this.currPitchDeg * Math.PI) / 180;
-      const yawRad = (this.currYawDeg * Math.PI) / 180;
+      const effPitchRad = this.getEffectivePitchDeg(this.currPitchDeg, this.currAlt) * DEG_TO_RAD;
       const worldPerPx = (2 * this.currAlt * TAN_HALF_FOV) / Math.max(1, this.viewportHeight);
+      const sinPitch = Math.max(0.35, Math.sin(effPitchRad));
 
-      // Right vector on XZ plane: (cos(yaw), -sin(yaw)); Forward (North at yaw=0): (-sin(yaw), -cos(yaw))
-      const rightX = Math.cos(yawRad);
-      const rightZ = -Math.sin(yawRad);
-      const fwdX = -Math.sin(yawRad);
-      const fwdZ = -Math.cos(yawRad);
-
-      const sinPitch = Math.max(0.35, Math.sin(pitchRad));
       const panRight = -dx * worldPerPx;
       const panFwd = (dy * worldPerPx) / sinPitch;
-
-      this.goalX += rightX * panRight + fwdX * panFwd;
-      this.goalZ = clamp(
-        this.goalZ + rightZ * panRight + fwdZ * panFwd,
-        PLAYABLE_Z_MIN,
-        PLAYABLE_Z_MAX
-      );
+      this.applyTangentPan(panRight, panFwd);
     } else if (this.dragMode === 'orbit') {
       this.goalYawDeg -= dx * 0.28;
       this.goalPitchDeg = clamp(this.goalPitchDeg + dy * 0.24, MIN_PITCH_DEG, MAX_PITCH_DEG);
@@ -1678,12 +2142,10 @@ export class EarthScene {
     this.activePointerId = null;
 
     if (wasClick && this.store) {
-      const hit = this.pickTerrainAtClient(e.clientX, e.clientY);
+      const hit = this.pickSphereTerrainAtClient(e.clientX, e.clientY);
       if (hit) {
-        const canonicalX = wrapWorldX(hit.x);
-        const canonicalZ = clamp(hit.z, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
-        this.selectedCanonicalXZ = { x: canonicalX, z: canonicalZ };
-        const info = this.store.sampleTerrainInfo(canonicalX, canonicalZ);
+        this.selectedLocation = { lat: hit.lat, lon: hit.lon, u: hit.u, v: hit.v };
+        const info = this.store.sampleTerrainInfoLatLon(hit.lat, hit.lon);
         this.selectedLastDemZoom = info.demZoom;
         this.callbacks.onSelectTerrain?.(info);
       }
@@ -1695,8 +2157,8 @@ export class EarthScene {
   private readonly onPointerLeave = (): void => {
     this.pointerInside = false;
     this.hoverDirty = false;
-    if (this.hoverCanonicalXZ !== null) {
-      this.hoverCanonicalXZ = null;
+    if (this.hoverLocation !== null) {
+      this.hoverLocation = null;
       this.callbacks.onHoverTerrain?.(null);
     }
   };
@@ -1705,7 +2167,8 @@ export class EarthScene {
     e.preventDefault();
     this.cancelFlyTo();
 
-    const rawDelta = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaMode === 2 ? e.deltaY * 240 : e.deltaY;
+    const rawDelta =
+      e.deltaMode === 1 ? e.deltaY * 18 : e.deltaMode === 2 ? e.deltaY * 240 : e.deltaY;
     const clampedDelta = clamp(rawDelta, -180, 180);
     const zoomFactor = Math.exp(clampedDelta * 0.00145);
 
@@ -1714,26 +2177,23 @@ export class EarthScene {
     const ratio = newAlt / Math.max(oldAlt, 1e-6);
     this.goalAlt = newAlt;
 
-    // Anchor zoom smoothly toward the cursor's 3D terrain hit point
-    const hit = this.pickTerrainAtClient(e.clientX, e.clientY);
+    // Anchor zoom smoothly toward the cursor's exact 3D sphere hit point
+    const hit = this.pickSphereTerrainAtClient(e.clientX, e.clientY);
     if (hit && Math.abs(ratio - 1) > 1e-4) {
-      const hitX = nearestWrappedX(wrapWorldX(hit.x), this.goalX);
-      const hitZ = clamp(hit.z, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
+      let dLat = hit.lat - this.goalLat;
+      let dLon = shortestAngleDeltaDeg(this.goalLon, hit.lon);
 
-      let dx = hitX - this.goalX;
-      let dz = hitZ - this.goalZ;
-      const dist = Math.hypot(dx, dz);
-      const maxPullDist = oldAlt * 3.2;
-      if (dist > maxPullDist && dist > 1e-6) {
-        const s = maxPullDist / dist;
-        dx *= s;
-        dz *= s;
+      const maxPullDeg = clamp((oldAlt / GLOBE_RADIUS) * RAD_TO_DEG * 2.2, 0.25, 65);
+      const angDist = Math.hypot(dLat, dLon);
+      if (angDist > maxPullDeg && angDist > 1e-6) {
+        const s = maxPullDeg / angDist;
+        dLat *= s;
+        dLon *= s;
       }
 
-      // Full cursor lock when zooming in, gentler pullback when zooming out
-      const pullWeight = ratio < 1 ? 1 - ratio : (1 - ratio) * 0.35;
-      this.goalX += dx * pullWeight;
-      this.goalZ = clamp(this.goalZ + dz * pullWeight, PLAYABLE_Z_MIN, PLAYABLE_Z_MAX);
+      const pullWeight = ratio < 1 ? 1 - ratio : (1 - ratio) * 0.25;
+      this.goalLat = clamp(this.goalLat + dLat * pullWeight, -MAX_TARGET_LAT, MAX_TARGET_LAT);
+      this.goalLon += dLon * pullWeight;
     }
 
     this.pointerClientX = e.clientX;
@@ -1794,19 +2254,8 @@ export class EarthScene {
       moveRight /= len;
       moveFwd /= len;
 
-      const yawRad = (this.currYawDeg * Math.PI) / 180;
-      const rightX = Math.cos(yawRad);
-      const rightZ = -Math.sin(yawRad);
-      const fwdX = -Math.sin(yawRad);
-      const fwdZ = -Math.cos(yawRad);
-
-      const panSpeed = this.currAlt * 1.15 * dt;
-      this.goalX += (rightX * moveRight + fwdX * moveFwd) * panSpeed;
-      this.goalZ = clamp(
-        this.goalZ + (rightZ * moveRight + fwdZ * moveFwd) * panSpeed,
-        PLAYABLE_Z_MIN,
-        PLAYABLE_Z_MAX
-      );
+      const panSpeed = Math.min(this.currAlt * 1.1, GLOBE_RADIUS * 1.15) * dt;
+      this.applyTangentPan(moveRight * panSpeed, moveFwd * panSpeed);
       this.hoverDirty = true;
     }
 

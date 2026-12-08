@@ -29,11 +29,12 @@ export default function App() {
   const [mapMode, setMapMode] = useState<MapMode>('natural');
   const [reliefMultiplier, setReliefMultiplier] = useState(1.0);
   const [sunAzimuth, setSunAzimuth] = useState(315);
-  const [showHex, setShowHex] = useState(false);
+  const [showHex, setShowHex] = useState(true);
+  const [showRoads, setShowRoads] = useState(true);
   const [hexScale, setHexScale] = useState<HexGridScale>('auto');
   const [showLandmarks, setShowLandmarks] = useState(true);
   const [showPasses, setShowPasses] = useState(true);
-  const [activeTheaterId, setActiveTheaterId] = useState<string | null>(null);
+  const [activeTheaterId, setActiveTheaterId] = useState<string | null>('global');
 
   const [hoverTerrain, setHoverTerrain] = useState<TerrainInfo | null>(null);
   const [selectedTerrain, setSelectedTerrain] = useState<TerrainInfo | null>(null);
@@ -125,6 +126,10 @@ export default function App() {
   }, [showHex, loaded]);
 
   useEffect(() => {
+    sceneRef.current?.setShowRoads(showRoads);
+  }, [showRoads, loaded]);
+
+  useEffect(() => {
     sceneRef.current?.setHexScale(hexScale);
   }, [hexScale, loaded]);
 
@@ -171,6 +176,10 @@ export default function App() {
         case 'h':
         case 'H':
           setShowHex((v) => !v);
+          break;
+        case 'l':
+        case 'L':
+          setShowRoads((v) => !v);
           break;
         case 'v':
         case 'V':
@@ -262,8 +271,8 @@ export default function App() {
     sceneRef.current?.flyTo({
       lat: pin.lat,
       lon: pin.lon,
-      altitude: 1.35,
-      pitchDeg: 36,
+      altitude: 1.65,
+      pitchDeg: 35,
     });
     sceneRef.current?.selectAtLatLon(pin.lat, pin.lon);
   }, []);
@@ -309,12 +318,14 @@ export default function App() {
         <BottomDock
           mapMode={mapMode}
           showHex={showHex}
+          showRoads={showRoads}
           showLandmarks={showLandmarks}
           showPasses={showPasses}
           hoverTerrain={hoverTerrain}
           telemetry={telemetry}
           onMapModeChange={setMapMode}
           onToggleHex={() => setShowHex((v) => !v)}
+          onToggleRoads={() => setShowRoads((v) => !v)}
           onToggleLandmarks={() => setShowLandmarks((v) => !v)}
           onTogglePasses={() => setShowPasses((v) => !v)}
           onTogglePitchPreset={() => sceneRef.current?.togglePitchPreset()}
@@ -344,7 +355,7 @@ export default function App() {
         </div>
         <div className="loading-title">山河纪</div>
         <div className="loading-sub">
-          TERRA STRATEGIA · 正在加载真实地球高程与自然地貌数据…
+          TERRA STRATEGIA · 正在加载真实地球 3D 球体、高程与全球路网…
         </div>
       </div>
 
