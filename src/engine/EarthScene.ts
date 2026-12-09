@@ -1,5 +1,10 @@
 import * as THREE from 'three';
+import { CITY_BY_ID } from '../data/cities';
+import { FACTIONS_1400, FACTION_BY_ID } from '../data/factions1400';
 import { EARTH_LANDMARKS } from '../data/landmarks';
+import type { CityType, HistoricalCity } from '../types/city';
+import type { Faction1400 } from '../types/faction';
+import type { ComputedRoute, RouteEndpoint } from '../types/route';
 import type {
   EarthLandmark,
   EngineTelemetry,
@@ -8,6 +13,7 @@ import type {
   ReconPin,
   TerrainInfo,
 } from '../types/terrain';
+import { CityRenderer } from './CityRenderer';
 import {
   clamp,
   computeSphereHeightScale,
@@ -24,6 +30,8 @@ import {
   wrapUnit,
 } from './geo';
 import { QuadtreeTerrain } from './QuadtreeTerrain';
+import { computeMultiRoutes } from './RoutePlanner';
+import { RouteRenderer } from './RouteRenderer';
 import { TerrainDataStore } from './TerrainDataStore';
 import type { TerrainRenderSettings } from './terrainShader';
 
@@ -35,13 +43,29 @@ export interface ProjectedLabel {
   opacity: number;
 }
 
+export interface RouteState {
+  active: boolean;
+  start: RouteEndpoint | null;
+  end: RouteEndpoint | null;
+  routes: ComputedRoute[];
+  selectedRouteId: string | null;
+}
+
 export interface EarthSceneCallbacks {
   onLoaded?: () => void;
   onLoadError?: (msg: string) => void;
   onHoverTerrain?: (info: TerrainInfo | null) => void;
   onSelectTerrain?: (info: TerrainInfo | null) => void;
+  onHoverCity?: (city: HistoricalCity | null) => void;
+  onSelectCity?: (city: HistoricalCity | null) => void;
+  onRouteStateChange?: (state: RouteState) => void;
   onTelemetry?: (telemetry: EngineTelemetry) => void;
-  onProjectLabels?: (landmarks: ProjectedLabel[], pins: ProjectedLabel[]) => void;
+  onProjectLabels?: (
+    landmarks: ProjectedLabel[],
+    pins: ProjectedLabel[],
+    cities: ProjectedLabel[],
+    factions: ProjectedLabel[]
+  ) => void;
 }
 
 // Camera bounds on the GLOBE_RADIUS = 63.71 sphere (1 unit = 100 km)
@@ -88,8 +112,12 @@ const WHEEL_PICK_CACHE_PX_SQ = 16; // < 4px delta
 export type QualityMode = 'balanced' | 'high';
 
 // Screen-space label de-overlap & HUD safe zones (px)
-const LABEL_DEOVERLAP_DX = 112;
-const LABEL_DEOVERLAP_DY = 30;
+const LABEL_HALF_W = 56; // 112px landmark spacing
+const LABEL_HALF_H = 15; // 30px landmark spacing
+const CITY_LABEL_HALF_W = 48; // 96px city spacing
+const CITY_LABEL_HALF_H = 12; // 24px city spacing
+const FACTION_LABEL_DX = 124; // cartographic empire title spacing
+const FACTION_LABEL_DY = 36;
 const HUD_TOP_CULL_Y = 64;
 const HUD_TOP_FADE_Y = 82;
 const HUD_BOTTOM_CULL_MARGIN = 92;
@@ -144,6 +172,29 @@ interface ReconBeaconEntry {
 }
 
 interface LabelCandidate {
+  kind: 'landmark' | 'city';
+  index: number;
+  priority: number;
+  score: number;
+}
+
+interface CityLabelTemp {
+  id: string;
+  x: number;
+  y: number;
+  opacity: number;
+}
+
+interface FactionLabelEntry {
+  faction: Faction1400;
+  u: number;
+  v: number;
+  normal: THREE.Vector3;
+  cachedDataRev: number;
+  cachedElevMeters: number;
+}
+
+interface FactionCandidate {
   index: number;
   priority: number;
   score: number;
@@ -152,6 +203,8 @@ interface LabelCandidate {
 interface ScreenBox {
   x: number;
   y: number;
+  halfW: number;
+  halfH: number;
 }
 
 interface FlyAnimation {
@@ -206,8 +259,9 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 function getLandmarkPriority(category: EarthLandmark['category']): number {
-  if (category === 'pass' || category === 'strait') return 3;
-  if (category === 'mountain') return 2;
+  // Unified label priority: SelectedCity(8) > ReconPins(7) > Tier1 City(6) > Pass/Strait(5) > Tier2 City(4) > Mountain(3) > Tier3 City(2) > Other(1)
+  if (category === 'pass' || category === 'strait') return 5;
+  if (category === 'mountain') return 3;
   return 1;
 }
 
@@ -328,9 +382,18 @@ export class EarthScene {
   private readonly fogSpace = new THREE.Color(0x040810);
   private readonly fogLowOverlay = new THREE.Color(0x1e3246);
 
-  // Terrain engine
+  // Terrain, 1400 AD 3D City & Multi-Route engines
   private store: TerrainDataStore | null = null;
   private quadtree: QuadtreeTerrain | null = null;
+  private cityRenderer: CityRenderer | null = null;
+  private routeRenderer: RouteRenderer | null = null;
+
+  // Multi-route 2-point planning state
+  private routeMode = false;
+  private routeStart: RouteEndpoint | null = null;
+  private routeEnd: RouteEndpoint | null = null;
+  private computedRoutes: ComputedRoute[] = [];
+  private selectedRouteId: string | null = null;
 
   // Render settings & user control state
   private mapMode: MapMode = 'natural';
@@ -341,6 +404,11 @@ export class EarthScene {
   private qualityMode: QualityMode = 'high';
   private showLandmarks = true;
   private showPasses = true;
+  private showCities = true;
+  private cityTypeFilter: CityType | 'all' = 'all';
+  private showFactions = true;
+  private factionOpacity = 0.68;
+  private highlightedFactionId: string | null = null;
 
   private readonly renderSettings: TerrainRenderSettings;
 
@@ -406,11 +474,13 @@ export class EarthScene {
   private lastWheelPickHit: SpherePickResult | null = null;
   private readonly keysDown = new Set<string>();
 
-  // Hover & selection state (in lat/lon + Mercator UV)
+  // Hover & selection state (in lat/lon + Mercator UV, plus 1400 AD 3D cities)
   private hoverLocation: { lat: number; lon: number; u: number; v: number } | null = null;
   private selectedLocation: { lat: number; lon: number; u: number; v: number } | null = null;
   private selectedLastDemZoom = -1;
   private lastSelectionCheckDataRev = -1;
+  private hoveredCityId: string | null = null;
+  private selectedCityId: string | null = null;
 
   // Instanced 3D 关隘 Fortress Gates & User Recon Beacons (4 draw calls total!)
   private readonly fortressGroup = new THREE.Group();
@@ -447,12 +517,19 @@ export class EarthScene {
   private readonly colorPinGemA = new THREE.Color(0xffcf75);
   private readonly colorPinGemDefault = new THREE.Color(0xf0d89c);
 
-  // Precomputed landmarks, dirty-check state & reusable projection buffers
+  // Precomputed landmarks, factions, dirty-check state & reusable projection buffers
   private readonly landmarkEntries: LandmarkCacheEntry[];
   private readonly projectedLandmarks: ProjectedLabel[];
+  private readonly factionEntries: FactionLabelEntry[];
+  private readonly projectedFactions: ProjectedLabel[];
+  private readonly factionCandidates: FactionCandidate[] = [];
+  private readonly placedFactionBoxes: ScreenBox[] = [];
   private projectedPins: ProjectedLabel[] = [];
+  private readonly projectedCityPool: ProjectedLabel[] = [];
+  private readonly projectedCities: ProjectedLabel[] = [];
+  private readonly cityLabelTemps: CityLabelTemp[] = [];
   private readonly placedLabelBoxes: ScreenBox[] = [];
-  private readonly landmarkCandidates: LabelCandidate[] = [];
+  private readonly labelCandidates: LabelCandidate[] = [];
   private readonly lastLabelVpElements = new Float32Array(16);
   private lastLabelViewportW = -1;
   private lastLabelViewportH = -1;
@@ -570,6 +647,9 @@ export class EarthScene {
       mapMode: this.mapMode,
       showHex: this.showHex,
       hexSpacingWorld: this.computeHexSpacingWorld(this.currAlt),
+      showFactions: this.showFactions,
+      factionOpacity: this.factionOpacity,
+      highlightedFactionNumId: 0,
       sunDir: new THREE.Vector3(),
       hoverMercUV: new THREE.Vector2(),
       selectedMercUV: new THREE.Vector2(),
@@ -607,6 +687,27 @@ export class EarthScene {
 
     this.projectedLandmarks = this.landmarkEntries.map((entry) => ({
       id: entry.landmark.id,
+      x: 0,
+      y: 0,
+      visible: false,
+      opacity: 0,
+    }));
+
+    this.factionEntries = FACTIONS_1400.map((faction) => {
+      const uv = lonLatToMercatorUV(faction.labelLon, faction.labelLat);
+      const n = sphereNormal(faction.labelLat, faction.labelLon);
+      return {
+        faction,
+        u: uv.u,
+        v: uv.v,
+        normal: new THREE.Vector3(n.x, n.y, n.z),
+        cachedDataRev: -1,
+        cachedElevMeters: 0,
+      };
+    });
+
+    this.projectedFactions = this.factionEntries.map((entry) => ({
+      id: entry.faction.id,
       x: 0,
       y: 0,
       visible: false,
@@ -659,6 +760,19 @@ export class EarthScene {
       this.quadtree = new QuadtreeTerrain(store);
       this.scene.add(this.quadtree.group);
 
+      this.cityRenderer = new CityRenderer(store);
+      this.cityRenderer.initAfterDemLoaded();
+      this.cityRenderer.setVisible(this.showCities);
+      this.cityRenderer.setTypeFilter(this.cityTypeFilter);
+      this.cityRenderer.setSelectedCityId(this.selectedCityId);
+      this.cityRenderer.setHoveredCityId(this.hoveredCityId);
+      this.scene.add(this.cityRenderer.group);
+
+      this.routeRenderer = new RouteRenderer(store);
+      this.routeRenderer.setEndpoints(this.routeStart, this.routeEnd);
+      this.routeRenderer.setRoutes(this.computedRoutes, this.selectedRouteId);
+      this.scene.add(this.routeRenderer.group);
+
       // Snap initial surface elevation so frame 1 is grounded cleanly
       this.currentHeightScale = computeSphereHeightScale(this.currAlt, this.reliefMultiplier);
       const uv = lonLatToMercatorUV(this.currLon, this.currLat);
@@ -701,6 +815,18 @@ export class EarthScene {
     this.passFortresses.length = 0;
     this.passFortressByLandmarkIndex.clear();
     this.disposeFortressMeshes();
+
+    if (this.routeRenderer) {
+      this.scene.remove(this.routeRenderer.group);
+      this.routeRenderer.dispose();
+      this.routeRenderer = null;
+    }
+
+    if (this.cityRenderer) {
+      this.scene.remove(this.cityRenderer.group);
+      this.cityRenderer.dispose();
+      this.cityRenderer = null;
+    }
 
     if (this.quadtree) {
       this.scene.remove(this.quadtree.group);
@@ -787,6 +913,211 @@ export class EarthScene {
       this.labelsDirty = true;
     }
     this.markActivity();
+  }
+
+  public setShowCities(v: boolean): void {
+    if (this.showCities !== v) {
+      this.showCities = v;
+      this.cityRenderer?.setVisible(v);
+      if (!v && this.hoveredCityId !== null) {
+        this.hoveredCityId = null;
+        this.cityRenderer?.setHoveredCityId(null);
+        this.callbacks.onHoverCity?.(null);
+        const canvas = this.renderer?.domElement;
+        if (canvas && this.dragMode === 'none') {
+          canvas.style.cursor = 'default';
+        }
+      }
+      this.labelsDirty = true;
+    }
+    this.markActivity();
+  }
+
+  public setCityTypeFilter(filter: CityType | 'all'): void {
+    if (this.cityTypeFilter !== filter) {
+      this.cityTypeFilter = filter;
+      this.cityRenderer?.setTypeFilter(filter);
+      this.labelsDirty = true;
+    }
+    this.markActivity();
+  }
+
+  public setShowFactions(v: boolean): void {
+    if (this.showFactions !== v) {
+      this.showFactions = v;
+      this.renderSettings.showFactions = v;
+      this.labelsDirty = true;
+    }
+    this.markActivity();
+  }
+
+  public setFactionOpacity(v: number): void {
+    const clamped = clamp(v, 0.15, 1.0);
+    if (Math.abs(this.factionOpacity - clamped) > 1e-4) {
+      this.factionOpacity = clamped;
+      this.renderSettings.factionOpacity = clamped;
+      this.labelsDirty = true;
+    }
+    this.markActivity();
+  }
+
+  public setHighlightedFactionId(factionId: string | null): void {
+    const faction = factionId ? (FACTION_BY_ID.get(factionId) ?? null) : null;
+    const nextId = faction ? faction.id : null;
+    const nextNumId = faction ? faction.numericId : 0;
+    if (
+      this.highlightedFactionId !== nextId ||
+      this.renderSettings.highlightedFactionNumId !== nextNumId
+    ) {
+      this.highlightedFactionId = nextId;
+      this.renderSettings.highlightedFactionNumId = nextNumId;
+      this.labelsDirty = true;
+    }
+    this.markActivity();
+  }
+
+  public flyToFaction(factionId: string): void {
+    const faction = FACTION_BY_ID.get(factionId);
+    if (!faction) return;
+    if (!this.showFactions) {
+      this.showFactions = true;
+      this.renderSettings.showFactions = true;
+    }
+    this.setHighlightedFactionId(faction.id);
+    this.flyTo({
+      lat: faction.labelLat,
+      lon: faction.labelLon,
+      altitude: faction.focusAlt,
+      pitchDeg: clamp(lerp(42, 72, smoothstep(14, 65, faction.focusAlt)), 40, 78),
+    });
+  }
+
+  public selectCity(cityId: string | null): void {
+    const city = cityId ? (CITY_BY_ID.get(cityId) ?? null) : null;
+    const nextId = city ? city.id : null;
+    const changed = this.selectedCityId !== nextId;
+    this.selectedCityId = nextId;
+    this.cityRenderer?.setSelectedCityId(nextId);
+
+    if (city) {
+      // Clear terrain selection cleanly when a city is selected
+      if (this.selectedLocation !== null) {
+        this.selectedLocation = null;
+        this.selectedLastDemZoom = -1;
+        this.lastSelectionCheckDataRev = -1;
+        this.renderSettings.hasSelected = false;
+        this.callbacks.onSelectTerrain?.(null);
+      }
+      this.callbacks.onSelectCity?.(city);
+    } else if (changed) {
+      this.callbacks.onSelectCity?.(null);
+    }
+
+    if (changed) {
+      this.labelsDirty = true;
+    }
+    this.markActivity();
+  }
+
+  public flyToCity(cityId: string): void {
+    const city = CITY_BY_ID.get(cityId);
+    if (!city) return;
+    const targetAlt = city.tier === 1 ? 2.6 : city.tier === 2 ? 2.1 : 1.7;
+    this.flyTo({
+      lat: city.lat,
+      lon: city.lon,
+      altitude: targetAlt,
+      pitchDeg: 35,
+    });
+    this.selectCity(city.id);
+  }
+
+  public setRouteMode(enabled: boolean): void {
+    if (this.routeMode === enabled) return;
+    this.routeMode = enabled;
+    const canvas = this.renderer?.domElement;
+    if (canvas && this.dragMode === 'none') {
+      canvas.style.cursor = enabled ? 'crosshair' : 'default';
+    }
+    this.emitRouteState();
+    this.markActivity();
+  }
+
+  public setRoutePointFromCity(slot: 'start' | 'end', cityId: string): void {
+    const city = CITY_BY_ID.get(cityId);
+    if (!city) return;
+    const endpoint: RouteEndpoint = {
+      lat: city.lat,
+      lon: city.lon,
+      label: city.nameZh,
+      cityId: city.id,
+    };
+    if (slot === 'start') {
+      this.routeStart = endpoint;
+    } else {
+      this.routeEnd = endpoint;
+    }
+    if (!this.routeMode) {
+      this.routeMode = true;
+    }
+    this.recomputeRoutes();
+    this.markActivity();
+  }
+
+  public swapRouteEndpoints(): void {
+    const prevStart = this.routeStart;
+    this.routeStart = this.routeEnd;
+    this.routeEnd = prevStart;
+    this.recomputeRoutes();
+    this.markActivity();
+  }
+
+  public selectRoute(routeId: string): void {
+    if (!this.computedRoutes.some((r) => r.id === routeId)) return;
+    if (this.selectedRouteId === routeId) return;
+    this.selectedRouteId = routeId;
+    this.routeRenderer?.setActiveRouteId(routeId);
+    this.emitRouteState();
+    this.markActivity();
+  }
+
+  public clearRoutes(): void {
+    this.routeStart = null;
+    this.routeEnd = null;
+    this.computedRoutes = [];
+    this.selectedRouteId = null;
+    this.routeRenderer?.setEndpoints(null, null);
+    this.routeRenderer?.setRoutes([], null);
+    this.emitRouteState();
+    this.markActivity();
+  }
+
+  private emitRouteState(): void {
+    this.callbacks.onRouteStateChange?.({
+      active: this.routeMode,
+      start: this.routeStart,
+      end: this.routeEnd,
+      routes: this.computedRoutes,
+      selectedRouteId: this.selectedRouteId,
+    });
+  }
+
+  private recomputeRoutes(): void {
+    if (!this.store || !this.routeStart || !this.routeEnd) {
+      this.computedRoutes = [];
+      this.selectedRouteId = null;
+      this.routeRenderer?.setEndpoints(this.routeStart, this.routeEnd);
+      this.routeRenderer?.setRoutes([], null);
+      this.emitRouteState();
+      return;
+    }
+
+    const routes = computeMultiRoutes(this.store, this.routeStart, this.routeEnd);
+    this.computedRoutes = routes;
+    this.selectedRouteId = routes.length > 0 ? routes[0].id : null;
+    this.routeRenderer?.setEndpoints(this.routeStart, this.routeEnd);
+    this.routeRenderer?.setRoutes(routes, this.selectedRouteId);
+    this.emitRouteState();
   }
 
   public setReconPins(pins: ReconPin[]): void {
@@ -891,6 +1222,13 @@ export class EarthScene {
     const normLon = normalizeAngleDeg(lon);
     const uv = lonLatToMercatorUV(normLon, clampedLat);
 
+    if (this.selectedCityId !== null) {
+      this.selectedCityId = null;
+      this.cityRenderer?.setSelectedCityId(null);
+      this.callbacks.onSelectCity?.(null);
+      this.labelsDirty = true;
+    }
+
     this.selectedLocation = { lat: clampedLat, lon: normLon, u: uv.u, v: uv.v };
     this.renderSettings.selectedMercUV.set(uv.u, uv.v);
     this.renderSettings.hasSelected = true;
@@ -910,6 +1248,12 @@ export class EarthScene {
     this.lastSelectionCheckDataRev = -1;
     this.renderSettings.hasSelected = false;
     this.callbacks.onSelectTerrain?.(null);
+    if (this.selectedCityId !== null) {
+      this.selectedCityId = null;
+      this.cityRenderer?.setSelectedCityId(null);
+      this.callbacks.onSelectCity?.(null);
+      this.labelsDirty = true;
+    }
     this.markActivity();
   }
 
@@ -958,6 +1302,7 @@ export class EarthScene {
     if (!this.store || !this.quadtree) return false;
     if (!this.isCameraSettled()) return false;
     if (this.hoverDirty || this.labelsDirty || this.dynamicDprDropped) return false;
+    if (this.computedRoutes.length > 0) return false;
     if (nowMs - this.lastActivityMs <= IDLE_DELAY_MS) return false;
     if (this.store.getCacheStats().activeLoads > 0) return false;
     if (this.store.getDataRevision() !== this.lastRenderedDataRev) return false;
@@ -1100,6 +1445,12 @@ export class EarthScene {
     this.frustum.setFromProjectionMatrix(this.projScreenMatrix);
 
     this.updateInstancedFortresses(timeSec, dataRev, heightScaleKey);
+    if (this.cityRenderer) {
+      this.cityRenderer.update(this.camera, this.currAlt, this.currentHeightScale, timeSec);
+    }
+    if (this.routeRenderer) {
+      this.routeRenderer.update(this.camera, this.currAlt, this.currentHeightScale, timeSec);
+    }
 
     // 6. Render WebGL frame
     this.renderer.render(this.scene, this.camera);
@@ -1377,20 +1728,24 @@ export class EarthScene {
     }
   }
 
-  // ==================== EXACT 3D SPHERE TERRAIN RAY-MARCHING PICKER ====================
+  // ==================== EXACT 3D SPHERE TERRAIN & CITY PICKING ====================
 
-  private pickSphereTerrainAtClient(clientX: number, clientY: number): SpherePickResult | null {
-    if (!this.renderer || !this.store) return null;
-
+  private buildCameraRayAtClient(clientX: number, clientY: number): boolean {
     const rect = this.canvasRect;
-    if (rect.width <= 0 || rect.height <= 0) return null;
+    if (rect.width <= 0 || rect.height <= 0) return false;
 
     const rx = (clientX - rect.left) / rect.width;
     const ry = (clientY - rect.top) / rect.height;
-    if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return null;
+    if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return false;
 
     this.tmpNdc.set(rx * 2 - 1, -(ry * 2 - 1));
     this.raycaster.setFromCamera(this.tmpNdc, this.camera);
+    return true;
+  }
+
+  private pickSphereTerrainAtClient(clientX: number, clientY: number): SpherePickResult | null {
+    if (!this.renderer || !this.store) return null;
+    if (!this.buildCameraRayAtClient(clientX, clientY)) return null;
 
     const origin = this.raycaster.ray.origin;
     const dir = this.raycaster.ray.direction;
@@ -1492,6 +1847,29 @@ export class EarthScene {
 
   private sampleHoverAtPointer(): void {
     if (!this.store) return;
+
+    // 1. Test 3D 1400 AD cities first for crisp city hover highlight & badge
+    let hoveredCity: HistoricalCity | null = null;
+    if (
+      this.cityRenderer &&
+      this.showCities &&
+      this.buildCameraRayAtClient(this.pointerClientX, this.pointerClientY)
+    ) {
+      hoveredCity = this.cityRenderer.pickCity(this.raycaster.ray, this.camera, this.currAlt);
+    }
+
+    const nextCityId = hoveredCity ? hoveredCity.id : null;
+    if (nextCityId !== this.hoveredCityId) {
+      this.hoveredCityId = nextCityId;
+      this.cityRenderer?.setHoveredCityId(nextCityId);
+      this.callbacks.onHoverCity?.(hoveredCity);
+      const canvas = this.renderer?.domElement;
+      if (canvas && this.dragMode === 'none') {
+        canvas.style.cursor = hoveredCity ? 'pointer' : this.routeMode ? 'crosshair' : 'default';
+      }
+    }
+
+    // 2. Sample underlying terrain for coordinate/elevation telemetry
     const hit = this.pickSphereTerrainAtClient(this.pointerClientX, this.pointerClientY);
     if (!hit) {
       if (this.hoverLocation !== null) {
@@ -1917,6 +2295,22 @@ export class EarthScene {
     return elev;
   }
 
+  private pushProjectedCity(id: string, x: number, y: number, opacity: number): void {
+    const idx = this.projectedCities.length;
+    let item = this.projectedCityPool[idx];
+    if (!item) {
+      item = { id, x, y, visible: true, opacity };
+      this.projectedCityPool.push(item);
+    } else {
+      item.id = id;
+      item.x = x;
+      item.y = y;
+      item.visible = true;
+      item.opacity = opacity;
+    }
+    this.projectedCities.push(item);
+  }
+
   private projectAllLabels(dataRev: number): void {
     if (!this.callbacks.onProjectLabels || !this.store) return;
 
@@ -1932,9 +2326,82 @@ export class EarthScene {
     const limbFadeEnd = Math.min(0.985, minHorizonDot + 0.08);
 
     this.placedLabelBoxes.length = 0;
-    this.landmarkCandidates.length = 0;
+    this.labelCandidates.length = 0;
+    this.cityLabelTemps.length = 0;
+    this.projectedCities.length = 0;
 
-    // 1. Project user Recon Pins first (highest priority) above their golden fortress crystal tip
+    // 1. Project visible 1400 AD 3D cities (SelectedCity placed first at Priority 8; others queued by tier 6/4/2)
+    if (this.showCities && this.cityRenderer) {
+      const anchors = this.cityRenderer.getVisibleCityAnchors();
+      for (let i = 0; i < anchors.length; i++) {
+        const anchor = anchors[i];
+        const city = anchor.city;
+        const isSelected = city.id === this.selectedCityId;
+
+        this.tmpVec3B.copy(anchor.worldPos).normalize();
+        const hemiDot = this.tmpVec3B.dot(this.tmpCamDir);
+        if (hemiDot < minHorizonDot) continue;
+
+        const limbFade = applyLimbFade ? smoothstep(minHorizonDot, limbFadeEnd, hemiDot) : 1.0;
+        let opacity = anchor.fade * limbFade;
+        if (!isSelected && opacity < 0.02) continue;
+
+        this.tmpVec3.copy(anchor.worldPos).addScaledVector(this.tmpVec3B, anchor.radius * 1.35);
+        this.tmpToPoint.subVectors(this.tmpVec3, this.camera.position);
+        if (this.tmpToPoint.dot(this.tmpCamForward) <= 0) continue;
+
+        const dist = this.tmpToPoint.length();
+        if (!isSelected && this.currAlt < 45) {
+          const horizonFade = 1 - smoothstep(this.currAlt * 3.8, this.currAlt * 6.4, dist);
+          opacity *= horizonFade;
+          if (opacity < 0.02) continue;
+        }
+
+        this.tmpVec3.project(this.camera);
+        if (this.tmpVec3.z < -1 || this.tmpVec3.z > 1) continue;
+
+        const sx = (this.tmpVec3.x * 0.5 + 0.5) * width;
+        const sy = (-this.tmpVec3.y * 0.5 + 0.5) * height;
+        if (
+          sx < 24 ||
+          sx > width - 24 ||
+          sy < HUD_TOP_CULL_Y ||
+          sy > height - HUD_BOTTOM_CULL_MARGIN
+        ) {
+          continue;
+        }
+
+        const hudFade = this.computeHudSafeZoneFade(sx, sy, height);
+        opacity = isSelected ? Math.max(opacity * hudFade, hudFade * limbFade) : opacity * hudFade;
+        if (opacity < 0.03) continue;
+
+        if (isSelected) {
+          // Priority 8: Selected city ALWAYS takes top priority
+          this.pushProjectedCity(city.id, sx, sy, opacity);
+          this.placedLabelBoxes.push({
+            x: sx,
+            y: sy,
+            halfW: CITY_LABEL_HALF_W,
+            halfH: CITY_LABEL_HALF_H,
+          });
+        } else {
+          const tempIdx = this.cityLabelTemps.length;
+          this.cityLabelTemps.push({ id: city.id, x: sx, y: sy, opacity });
+          const priority = city.tier === 1 ? 6 : city.tier === 2 ? 4 : 2;
+          this.labelCandidates.push({
+            kind: 'city',
+            index: tempIdx,
+            priority,
+            score:
+              opacity +
+              city.population1400k * 0.0002 -
+              dist / Math.max(this.currAlt * 20, 0.1),
+          });
+        }
+      }
+    }
+
+    // 2. Project user Recon Pins (Priority 7) above their golden fortress crystal tip
     for (let i = 0; i < this.beaconEntries.length; i++) {
       const entry = this.beaconEntries[i];
       const out = this.projectedPins[i];
@@ -1985,10 +2452,15 @@ export class EarthScene {
       out.y = sy;
       out.visible = true;
       out.opacity = opacity;
-      this.placedLabelBoxes.push({ x: sx, y: sy });
+      this.placedLabelBoxes.push({
+        x: sx,
+        y: sy,
+        halfW: LABEL_HALF_W,
+        halfH: LABEL_HALF_H,
+      });
     }
 
-    // 2. Project Earth landmarks & strategic passes with strict horizon occlusion
+    // 3. Project Earth landmarks & strategic passes (Passes=5, Mountains=3, Others=1)
     for (let i = 0; i < this.landmarkEntries.length; i++) {
       const entry = this.landmarkEntries[i];
       const out = this.projectedLandmarks[i];
@@ -2092,44 +2564,213 @@ export class EarthScene {
       out.visible = true;
       out.opacity = opacity;
 
-      this.landmarkCandidates.push({
+      this.labelCandidates.push({
+        kind: 'landmark',
         index: i,
         priority: entry.priority,
         score: opacity - dist / Math.max(this.currAlt * 20, 0.1),
       });
     }
 
-    // 3. Priority-ordered screen-space de-overlap (ReconPins > pass/strait > mountain > plain/etc.)
-    this.landmarkCandidates.sort((a, b) => {
+    // 4. Unified priority-ordered de-overlap:
+    // SelectedCity(8) > ReconPins(7) > Tier1 Cities(6) > Passes(5) > Tier2 Cities(4) > Mountains(3) > Tier3 Cities(2) > Plains/etc.(1)
+    this.labelCandidates.sort((a, b) => {
       if (b.priority !== a.priority) return b.priority - a.priority;
       if (Math.abs(b.score - a.score) > 0.02) return b.score - a.score;
+      if (a.kind !== b.kind) return a.kind === 'city' ? -1 : 1;
       return a.index - b.index;
     });
 
-    for (let i = 0; i < this.landmarkCandidates.length; i++) {
-      const out = this.projectedLandmarks[this.landmarkCandidates[i].index];
-      let collides = false;
-
-      for (let j = 0; j < this.placedLabelBoxes.length; j++) {
-        const box = this.placedLabelBoxes[j];
-        if (
-          Math.abs(out.x - box.x) < LABEL_DEOVERLAP_DX &&
-          Math.abs(out.y - box.y) < LABEL_DEOVERLAP_DY
-        ) {
-          collides = true;
-          break;
+    for (let i = 0; i < this.labelCandidates.length; i++) {
+      const cand = this.labelCandidates[i];
+      if (cand.kind === 'city') {
+        const temp = this.cityLabelTemps[cand.index];
+        let collides = false;
+        for (let j = 0; j < this.placedLabelBoxes.length; j++) {
+          const box = this.placedLabelBoxes[j];
+          if (
+            Math.abs(temp.x - box.x) < CITY_LABEL_HALF_W + box.halfW &&
+            Math.abs(temp.y - box.y) < CITY_LABEL_HALF_H + box.halfH
+          ) {
+            collides = true;
+            break;
+          }
         }
-      }
-
-      if (collides) {
-        out.visible = false;
-        out.opacity = 0;
+        if (!collides) {
+          this.pushProjectedCity(temp.id, temp.x, temp.y, temp.opacity);
+          this.placedLabelBoxes.push({
+            x: temp.x,
+            y: temp.y,
+            halfW: CITY_LABEL_HALF_W,
+            halfH: CITY_LABEL_HALF_H,
+          });
+        }
       } else {
-        this.placedLabelBoxes.push({ x: out.x, y: out.y });
+        const out = this.projectedLandmarks[cand.index];
+        let collides = false;
+        for (let j = 0; j < this.placedLabelBoxes.length; j++) {
+          const box = this.placedLabelBoxes[j];
+          if (
+            Math.abs(out.x - box.x) < LABEL_HALF_W + box.halfW &&
+            Math.abs(out.y - box.y) < LABEL_HALF_H + box.halfH
+          ) {
+            collides = true;
+            break;
+          }
+        }
+        if (collides) {
+          out.visible = false;
+          out.opacity = 0;
+        } else {
+          this.placedLabelBoxes.push({
+            x: out.x,
+            y: out.y,
+            halfW: LABEL_HALF_W,
+            halfH: LABEL_HALF_H,
+          });
+        }
       }
     }
 
-    this.callbacks.onProjectLabels(this.projectedLandmarks, this.projectedPins);
+    // 5. Project 1400 AD Cartographic Empire Titles (continental/orbital alt 12..190, fading out below alt 14)
+    this.factionCandidates.length = 0;
+    this.placedFactionBoxes.length = 0;
+
+    if (this.showFactions && this.currAlt >= 11.5 && this.currAlt <= 196.0) {
+      const globalFadeLow = smoothstep(11.5, 16.5, this.currAlt);
+      const globalFadeHigh = 1 - smoothstep(172.0, 196.0, this.currAlt);
+      const opacityScale = lerp(0.58, 1.0, this.factionOpacity);
+
+      for (let i = 0; i < this.factionEntries.length; i++) {
+        const entry = this.factionEntries[i];
+        const out = this.projectedFactions[i];
+        const faction = entry.faction;
+        const isHighlighted = faction.id === this.highlightedFactionId;
+
+        const maxAlt = isHighlighted ? 196.0 : Math.min(196.0, Math.max(faction.focusAlt * 4.6, 78.0));
+        if (this.currAlt > maxAlt) {
+          out.visible = false;
+          out.opacity = 0;
+          continue;
+        }
+
+        const hemiDot = entry.normal.dot(this.tmpCamDir);
+        if (hemiDot < minHorizonDot) {
+          out.visible = false;
+          out.opacity = 0;
+          continue;
+        }
+
+        const realmFadeHigh = isHighlighted
+          ? globalFadeHigh
+          : Math.min(globalFadeHigh, 1 - smoothstep(maxAlt * 0.78, maxAlt, this.currAlt));
+        const limbFade = applyLimbFade ? smoothstep(minHorizonDot, limbFadeEnd, hemiDot) : 1.0;
+        let opacity = globalFadeLow * realmFadeHigh * limbFade * opacityScale;
+        if (isHighlighted) {
+          opacity = Math.max(opacity, globalFadeLow * limbFade);
+        }
+        if (opacity < 0.03) {
+          out.visible = false;
+          out.opacity = 0;
+          continue;
+        }
+
+        if (entry.cachedDataRev !== dataRev) {
+          entry.cachedElevMeters = this.store.sampleElevationMeters(entry.u, entry.v).elev;
+          entry.cachedDataRev = dataRev;
+        }
+        const r =
+          GLOBE_RADIUS +
+          elevationToWorldY(entry.cachedElevMeters, this.currentHeightScale) +
+          Math.min(this.currAlt * 0.012, 0.45);
+        this.tmpVec3.copy(entry.normal).multiplyScalar(r);
+
+        this.tmpToPoint.subVectors(this.tmpVec3, this.camera.position);
+        if (this.tmpToPoint.dot(this.tmpCamForward) <= 0) {
+          out.visible = false;
+          out.opacity = 0;
+          continue;
+        }
+
+        this.tmpVec3.project(this.camera);
+        if (this.tmpVec3.z < -1 || this.tmpVec3.z > 1) {
+          out.visible = false;
+          out.opacity = 0;
+          continue;
+        }
+
+        const sx = (this.tmpVec3.x * 0.5 + 0.5) * width;
+        const sy = (-this.tmpVec3.y * 0.5 + 0.5) * height;
+        if (
+          sx < 40 ||
+          sx > width - 40 ||
+          sy < HUD_TOP_CULL_Y + 8 ||
+          sy > height - HUD_BOTTOM_CULL_MARGIN - 8
+        ) {
+          out.visible = false;
+          out.opacity = 0;
+          continue;
+        }
+
+        const hudFade = this.computeHudSafeZoneFade(sx, sy, height);
+        opacity *= hudFade;
+        if (opacity < 0.04) {
+          out.visible = false;
+          out.opacity = 0;
+          continue;
+        }
+
+        out.x = sx;
+        out.y = sy;
+        out.visible = true;
+        out.opacity = opacity;
+
+        this.factionCandidates.push({
+          index: i,
+          priority: isHighlighted ? 2 : 1,
+          score: faction.focusAlt + opacity * 5.0,
+        });
+      }
+
+      this.factionCandidates.sort((a, b) => {
+        if (b.priority !== a.priority) return b.priority - a.priority;
+        if (Math.abs(b.score - a.score) > 0.05) return b.score - a.score;
+        return a.index - b.index;
+      });
+
+      for (let i = 0; i < this.factionCandidates.length; i++) {
+        const out = this.projectedFactions[this.factionCandidates[i].index];
+        let collides = false;
+        for (let j = 0; j < this.placedFactionBoxes.length; j++) {
+          const box = this.placedFactionBoxes[j];
+          if (
+            Math.abs(out.x - box.x) < FACTION_LABEL_DX &&
+            Math.abs(out.y - box.y) < FACTION_LABEL_DY
+          ) {
+            collides = true;
+            break;
+          }
+        }
+        if (collides) {
+          out.visible = false;
+          out.opacity = 0;
+        } else {
+          this.placedFactionBoxes.push({ x: out.x, y: out.y, halfW: 0, halfH: 0 });
+        }
+      }
+    } else {
+      for (let i = 0; i < this.projectedFactions.length; i++) {
+        this.projectedFactions[i].visible = false;
+        this.projectedFactions[i].opacity = 0;
+      }
+    }
+
+    this.callbacks.onProjectLabels(
+      this.projectedLandmarks,
+      this.projectedPins,
+      this.projectedCities,
+      this.projectedFactions
+    );
   }
 
   // ==================== TELEMETRY & SPHERICAL MINIMAP VIEWPORT BOUNDS ====================
@@ -2520,7 +3161,7 @@ export class EarthScene {
     this.markActivity();
     const canvas = this.renderer?.domElement;
     if (canvas) {
-      canvas.style.cursor = 'default';
+      canvas.style.cursor = this.routeMode ? 'crosshair' : 'default';
       try {
         if (canvas.hasPointerCapture(e.pointerId)) {
           canvas.releasePointerCapture(e.pointerId);
@@ -2539,14 +3180,95 @@ export class EarthScene {
     this.dragMode = 'none';
     this.activePointerId = null;
 
-    if (wasClick && this.store) {
-      const hit = this.pickSphereTerrainAtClient(e.clientX, e.clientY);
-      if (hit) {
-        this.selectedLocation = { lat: hit.lat, lon: hit.lon, u: hit.u, v: hit.v };
-        const info = this.store.sampleTerrainInfoLatLon(hit.lat, hit.lon);
-        this.selectedLastDemZoom = info.demZoom;
-        this.lastSelectionCheckDataRev = this.store.getDataRevision();
-        this.callbacks.onSelectTerrain?.(info);
+    if (wasClick) {
+      const hasRay = this.buildCameraRayAtClient(e.clientX, e.clientY);
+      let pickedCity: HistoricalCity | null = null;
+      if (hasRay && this.cityRenderer && this.showCities) {
+        pickedCity = this.cityRenderer.pickCity(this.raycaster.ray, this.camera, this.currAlt);
+      }
+
+      if (this.routeMode) {
+        // Check if clicking an alternative 3D route ribbon first (when not clicking a new city endpoint)
+        const isExistingEndpointCity =
+          pickedCity !== null &&
+          (pickedCity.id === this.routeStart?.cityId || pickedCity.id === this.routeEnd?.cityId);
+        if (
+          hasRay &&
+          this.routeRenderer &&
+          this.computedRoutes.length > 0 &&
+          (pickedCity === null || isExistingEndpointCity)
+        ) {
+          const pickedRouteId = this.routeRenderer.pickRoute(this.raycaster.ray, this.currAlt);
+          if (pickedRouteId && pickedRouteId !== this.selectedRouteId) {
+            this.selectRoute(pickedRouteId);
+            this.hoverDirty = true;
+            return;
+          }
+        }
+
+        // Build route endpoint from clicked 3D city or exact sphere terrain pick
+        let endpoint: RouteEndpoint | null = null;
+        if (pickedCity) {
+          endpoint = {
+            lat: pickedCity.lat,
+            lon: pickedCity.lon,
+            label: pickedCity.nameZh,
+            cityId: pickedCity.id,
+          };
+        } else if (this.store) {
+          const hit = this.pickSphereTerrainAtClient(e.clientX, e.clientY);
+          if (hit) {
+            const info = this.store.sampleTerrainInfoLatLon(hit.lat, hit.lon);
+            const latStr = `${Math.abs(hit.lat).toFixed(2)}°${hit.lat >= 0 ? 'N' : 'S'}`;
+            const lonStr = `${Math.abs(hit.lon).toFixed(2)}°${hit.lon >= 0 ? 'E' : 'W'}`;
+            endpoint = {
+              lat: hit.lat,
+              lon: hit.lon,
+              label: info.nearestRegion ? `${info.nearestRegion}附近` : `${latStr}, ${lonStr}`,
+            };
+          }
+        }
+
+        if (endpoint) {
+          if (!this.routeStart || (this.routeStart && this.routeEnd)) {
+            this.routeStart = endpoint;
+            this.routeEnd = null;
+            this.computedRoutes = [];
+            this.selectedRouteId = null;
+            this.routeRenderer?.setEndpoints(this.routeStart, null);
+            this.routeRenderer?.setRoutes([], null);
+            this.emitRouteState();
+          } else {
+            this.routeEnd = endpoint;
+            this.recomputeRoutes();
+          }
+        }
+      } else if (pickedCity) {
+        this.selectCity(pickedCity.id);
+      } else {
+        // Even outside routeMode, clicking a displayed alternative 3D route ribbon selects it
+        if (hasRay && this.routeRenderer && this.computedRoutes.length > 0) {
+          const pickedRouteId = this.routeRenderer.pickRoute(this.raycaster.ray, this.currAlt);
+          if (pickedRouteId) {
+            this.selectRoute(pickedRouteId);
+            this.hoverDirty = true;
+            return;
+          }
+        }
+
+        if (this.store) {
+          if (this.selectedCityId !== null) {
+            this.selectCity(null);
+          }
+          const hit = this.pickSphereTerrainAtClient(e.clientX, e.clientY);
+          if (hit) {
+            this.selectedLocation = { lat: hit.lat, lon: hit.lon, u: hit.u, v: hit.v };
+            const info = this.store.sampleTerrainInfoLatLon(hit.lat, hit.lon);
+            this.selectedLastDemZoom = info.demZoom;
+            this.lastSelectionCheckDataRev = this.store.getDataRevision();
+            this.callbacks.onSelectTerrain?.(info);
+          }
+        }
       }
     }
 
@@ -2557,6 +3279,15 @@ export class EarthScene {
     this.markActivity();
     this.pointerInside = false;
     this.hoverDirty = false;
+    if (this.hoveredCityId !== null) {
+      this.hoveredCityId = null;
+      this.cityRenderer?.setHoveredCityId(null);
+      this.callbacks.onHoverCity?.(null);
+      const canvas = this.renderer?.domElement;
+      if (canvas && this.dragMode === 'none') {
+        canvas.style.cursor = 'default';
+      }
+    }
     if (this.hoverLocation !== null) {
       this.hoverLocation = null;
       this.callbacks.onHoverTerrain?.(null);

@@ -1,5 +1,7 @@
 import * as THREE from 'three';
+import type { Faction1400 } from '../types/faction';
 import { TerrainDetailTextureSet, createTerrainDetailTextures } from './detailTextures';
+import { FactionOverlayAssets, buildFactionOverlayAssets } from './FactionOverlayBuilder';
 import { GLOBE_RADIUS, clamp, mercatorUVToLonLat, sphereNormal } from './geo';
 import { RiverSegment, TerrainDataStore } from './TerrainDataStore';
 import {
@@ -622,6 +624,7 @@ export class QuadtreeTerrain {
 
   private readonly store: TerrainDataStore;
   private readonly detailTextures: TerrainDetailTextureSet;
+  private readonly factionAssets: FactionOverlayAssets;
   private readonly sharedGeometry: THREE.BufferGeometry;
   private readonly sharedUniforms: SharedTerrainUniforms;
   private readonly meshPool: THREE.Mesh[] = [];
@@ -661,8 +664,9 @@ export class QuadtreeTerrain {
     this.group.name = 'SphericalQuadtreeGlobeGroup';
 
     this.detailTextures = createTerrainDetailTextures();
+    this.factionAssets = buildFactionOverlayAssets();
     this.sharedGeometry = createSharedTileGeometry(GRID_SEGMENTS);
-    this.sharedUniforms = createSharedTerrainUniforms(store, this.detailTextures);
+    this.sharedUniforms = createSharedTerrainUniforms(store, this.detailTextures, this.factionAssets);
 
     for (let i = 0; i < 44; i++) {
       this.allocatePooledMesh();
@@ -764,6 +768,10 @@ export class QuadtreeTerrain {
 
   hasPendingReElevation(): boolean {
     return this.pendingDirtyVisibleCount > 0;
+  }
+
+  sampleFactionAtLonLat(lon: number, lat: number): Faction1400 | null {
+    return this.factionAssets.sampleFactionAtLonLat(lon, lat);
   }
 
   private allocatePooledMesh(): THREE.Mesh {
@@ -1336,6 +1344,7 @@ export class QuadtreeTerrain {
     this.meshPool.length = 0;
     this.sharedGeometry.dispose();
     this.detailTextures.dispose();
+    this.factionAssets.dispose();
 
     this.group.remove(this.northCapMesh, this.southCapMesh, this.atmoMesh, this.starPoints);
     this.northCapGeom.dispose();

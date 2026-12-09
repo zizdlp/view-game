@@ -352,6 +352,44 @@ button {
   box-shadow: 0 0 12px rgba(212, 175, 106, 0.22);
 }
 
+.atlas-trigger-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #f5dfb0;
+  background: linear-gradient(180deg, rgba(212, 175, 106, 0.16) 0%, rgba(140, 102, 42, 0.08) 100%);
+  border: 1px solid rgba(212, 175, 106, 0.34);
+  transition: all 0.16s ease;
+  white-space: nowrap;
+}
+
+.atlas-trigger-btn:hover {
+  color: #fff7e2;
+  background: linear-gradient(180deg, rgba(212, 175, 106, 0.26) 0%, rgba(154, 114, 48, 0.16) 100%);
+  border-color: var(--border-brass-strong);
+}
+
+.atlas-trigger-btn.active {
+  color: #fff8e6;
+  background: linear-gradient(180deg, rgba(212, 175, 106, 0.34) 0%, rgba(162, 118, 46, 0.22) 100%);
+  border-color: var(--border-brass-strong);
+  box-shadow: 0 0 14px rgba(212, 175, 106, 0.24);
+}
+
+.atlas-filter-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-amber);
+  box-shadow: 0 0 6px rgba(235, 169, 68, 0.9);
+}
+
 /* Settings Popover */
 .settings-popover {
   position: absolute;
@@ -538,7 +576,7 @@ button {
   flex-direction: column;
   align-items: center;
   gap: 7px;
-  max-width: calc(100vw - 440px);
+  max-width: calc(100vw - 28px);
 }
 
 .telemetry-strip {
@@ -597,6 +635,31 @@ button {
   font-size: 11px;
 }
 
+.telemetry-city-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: rgba(212, 175, 106, 0.16);
+  border: 1px solid rgba(232, 194, 118, 0.52);
+  color: #fff4d8;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.telemetry-city-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.telemetry-city-sub {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
 .scale-bar-group {
   display: flex;
   align-items: center;
@@ -651,26 +714,26 @@ button {
 .command-dock {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: 46px;
-  padding: 0 10px;
+  padding: 0 8px;
   border-radius: var(--radius-lg);
 }
 
 .dock-mode-group {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .mode-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 34px;
-  padding: 0 10px;
+  padding: 0 7.5px;
   border-radius: 8px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--text-secondary);
   border: 1px solid transparent;
@@ -708,7 +771,7 @@ button {
 .dock-tools-group {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2.5px;
 }
 
 .dock-tool-btn {
@@ -716,12 +779,12 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3.5px;
   height: 32px;
-  min-width: 30px;
-  padding: 0 7px;
+  min-width: 26px;
+  padding: 0 5.5px;
   border-radius: 7px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-secondary);
   border: 1px solid transparent;
   transition: all 0.15s ease;
@@ -972,7 +1035,7 @@ button {
   right: 14px;
   bottom: 14px;
   z-index: 29;
-  width: 326px;
+  width: 316px;
   max-height: calc(100vh - 84px);
   border-radius: var(--radius-lg);
   display: flex;
@@ -1685,6 +1748,1000 @@ button {
   font-size: 10.5px;
 }
 
+/* 1400 AD Cartographic City Labels */
+.map-label-chip.cat-city {
+  transform: translate(-50%, -122%);
+  border-radius: 5px;
+  background: linear-gradient(180deg, rgba(16, 22, 32, 0.88) 0%, rgba(9, 13, 20, 0.90) 100%);
+  border: 1px solid rgba(212, 175, 106, 0.44);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.6);
+  font-family: var(--font-serif);
+  color: #f4efe3;
+  letter-spacing: 0.05em;
+}
+
+.map-label-chip.cat-city.tier-1 {
+  padding: 3px 8px 3px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  border-color: rgba(236, 198, 120, 0.78);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.7), 0 0 10px rgba(212, 175, 106, 0.18);
+  color: #fff7e4;
+}
+
+.map-label-chip.cat-city.tier-2 {
+  padding: 2px 7px 2px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  border-color: rgba(212, 175, 106, 0.36);
+}
+
+.map-label-chip.cat-city.tier-3 {
+  padding: 1.5px 6px 1.5px 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: rgba(11, 16, 24, 0.80);
+  border-color: rgba(185, 194, 208, 0.24);
+  color: #dce3ed;
+}
+
+.map-label-chip.cat-city.selected {
+  border-color: #ffe399;
+  background: linear-gradient(180deg, rgba(52, 38, 16, 0.94) 0%, rgba(16, 18, 25, 0.95) 100%);
+  box-shadow: 0 0 16px rgba(246, 206, 114, 0.5), 0 4px 14px rgba(0, 0, 0, 0.75);
+  color: #fff8e6;
+}
+
+.city-label-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 5px currentColor;
+}
+
+.tier-1 .city-label-dot {
+  width: 7px;
+  height: 7px;
+}
+
+/* 1400 AD Grand-Strategy Cartographic Empire Titles (pointer-events: none!) */
+.map-faction-title {
+  pointer-events: none;
+  user-select: none;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+  transform: translate(-50%, -50%);
+  padding: 2px 10px 3px;
+  border-radius: 99px;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(8, 12, 19, 0.56) 0%,
+    rgba(8, 12, 19, 0.18) 68%,
+    transparent 100%
+  );
+  font-family: var(--font-serif);
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.24em;
+  text-indent: 0.24em;
+  color: rgba(252, 246, 232, 0.92);
+  text-shadow:
+    0 1px 4px rgba(0, 0, 0, 0.95),
+    0 0 12px rgba(0, 0, 0, 0.78),
+    0 0 10px var(--faction-glow, rgba(212, 175, 106, 0.45));
+}
+
+.map-faction-title.highlighted {
+  font-size: 15px;
+  color: #fff9ea;
+  text-shadow:
+    0 1px 5px rgba(0, 0, 0, 0.98),
+    0 0 16px var(--faction-glow, rgba(242, 204, 116, 0.85));
+}
+
+.map-faction-underline {
+  width: 56%;
+  height: 1.5px;
+  border-radius: 99px;
+  opacity: 0.85;
+  box-shadow: 0 0 8px currentColor;
+}
+
+/* ==========================================================================
+   1400 AD City Atlas Drawer (Top-Left, cleanly above Minimap)
+   ========================================================================== */
+
+.city-atlas-drawer {
+  position: absolute;
+  top: 68px;
+  left: 14px;
+  z-index: 32;
+  width: 318px;
+  max-height: min(560px, calc(100vh - 306px));
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: fadeSlideDown 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.atlas-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 13px 9px;
+  background: linear-gradient(180deg, rgba(212, 175, 106, 0.12) 0%, transparent 100%);
+  border-bottom: 1px solid var(--border-brass-soft);
+}
+
+.atlas-mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 6px 12px 0;
+  background: rgba(6, 10, 16, 0.45);
+}
+
+.atlas-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  transition: all 0.14s ease;
+}
+
+.atlas-mode-btn:hover {
+  color: var(--text-primary);
+  border-color: rgba(212, 175, 106, 0.34);
+}
+
+.atlas-mode-btn.active {
+  color: #fff7e2;
+  background: linear-gradient(180deg, rgba(212, 175, 106, 0.28), rgba(154, 114, 48, 0.16));
+  border-color: var(--border-brass-strong);
+}
+
+.atlas-faction-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  flex-shrink: 0;
+  padding: 7px 9px 7px 12px;
+  border-radius: 7px;
+  background: rgba(11, 16, 24, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  text-align: left;
+  overflow: hidden;
+  transition: all 0.14s ease;
+}
+
+.atlas-faction-row:hover,
+.atlas-faction-row.highlighted {
+  background: rgba(212, 175, 106, 0.13);
+  border-color: rgba(212, 175, 106, 0.46);
+}
+
+.atlas-faction-bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+}
+
+.atlas-faction-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.32);
+}
+
+.atlas-faction-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.atlas-faction-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.atlas-faction-name {
+  font-family: var(--font-serif);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.atlas-faction-cap {
+  font-size: 10px;
+  color: var(--brass-bright);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.atlas-faction-note {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.atlas-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.atlas-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-serif);
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--brass-bright);
+  letter-spacing: 0.08em;
+}
+
+.atlas-stats-sub {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.atlas-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 12px;
+  background: rgba(6, 10, 16, 0.45);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.atlas-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.atlas-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.atlas-search-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 28px 0 28px;
+  border-radius: 7px;
+  background: rgba(5, 9, 15, 0.85);
+  border: 1px solid rgba(212, 175, 106, 0.24);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.15s ease;
+  user-select: text;
+}
+
+.atlas-search-input::placeholder {
+  color: var(--text-muted);
+}
+
+.atlas-search-input:focus {
+  border-color: var(--border-brass-strong);
+}
+
+.atlas-search-clear {
+  position: absolute;
+  right: 6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+}
+
+.atlas-search-clear:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.atlas-region-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(5, 9, 15, 0.72);
+  border: 1px solid rgba(212, 175, 106, 0.16);
+}
+
+.atlas-tab-btn {
+  height: 24px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  transition: all 0.14s ease;
+}
+
+.atlas-tab-btn:hover {
+  color: var(--text-primary);
+}
+
+.atlas-tab-btn.active {
+  color: #fff6df;
+  font-weight: 600;
+  background: linear-gradient(180deg, rgba(212, 175, 106, 0.30), rgba(162, 118, 46, 0.18));
+  border: 1px solid var(--border-brass-strong);
+}
+
+.atlas-type-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.atlas-type-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 23px;
+  padding: 0 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: all 0.14s ease;
+}
+
+.atlas-type-pill:hover {
+  color: var(--text-primary);
+  border-color: rgba(212, 175, 106, 0.38);
+}
+
+.atlas-type-pill.active {
+  color: #fff7e2;
+  font-weight: 600;
+  background: rgba(212, 175, 106, 0.22);
+  border-color: var(--border-brass-strong);
+}
+
+.atlas-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 6px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(212, 175, 106, 0.3) transparent;
+}
+
+.atlas-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.atlas-list::-webkit-scrollbar-thumb {
+  background: rgba(212, 175, 106, 0.3);
+  border-radius: 99px;
+}
+
+.atlas-city-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  flex-shrink: 0;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: rgba(11, 16, 24, 0.52);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  text-align: left;
+  transition: all 0.13s ease;
+}
+
+.atlas-city-row:hover {
+  background: rgba(212, 175, 106, 0.12);
+  border-color: rgba(212, 175, 106, 0.42);
+}
+
+.atlas-city-row.selected {
+  background: linear-gradient(90deg, rgba(212, 175, 106, 0.22), rgba(212, 175, 106, 0.08));
+  border-color: var(--border-brass-strong);
+}
+
+.atlas-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.atlas-row-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.atlas-row-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.atlas-row-name-line {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.atlas-row-name {
+  font-family: var(--font-serif);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.atlas-row-modern {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.atlas-row-meta {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.atlas-row-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.atlas-tier-stars {
+  font-size: 10px;
+  color: var(--brass-bright);
+  letter-spacing: 0.04em;
+}
+
+.atlas-row-pop {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.atlas-empty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.atlas-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 12px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  background: rgba(6, 10, 16, 0.72);
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+/* ==========================================================================
+   1400 AD City Inspector Dossier (Right Drawer)
+   ========================================================================== */
+
+.city-archetype-emblem {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+}
+
+.city-modern-tag {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  margin-left: 6px;
+}
+
+.city-badges-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+
+.city-tag-card {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(10, 15, 23, 0.66);
+  border: 1px solid rgba(212, 175, 106, 0.18);
+  min-width: 0;
+}
+
+.city-tag-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.city-tag-k {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.city-tag-v {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.city-summary-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, rgba(212, 175, 106, 0.09) 0%, rgba(11, 16, 24, 0.72) 100%);
+  border: 1px solid rgba(212, 175, 106, 0.24);
+  border-left: 3px solid var(--brass);
+  font-size: 12px;
+  color: #e4e0d5;
+  line-height: 1.58;
+}
+
+.city-profile-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.city-bar-row {
+  display: grid;
+  grid-template-columns: 56px 1fr 30px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.city-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  transition: width 0.25s ease;
+}
+
+.city-bar-fill.defense {
+  background: linear-gradient(90deg, #b83f3f, #e86b6b);
+}
+
+.city-bar-fill.commerce {
+  background: linear-gradient(90deg, #c28a2c, #f5cb69);
+}
+
+.city-bar-fill.craft {
+  background: linear-gradient(90deg, #c45d2a, #f29452);
+}
+
+.city-bar-fill.maritime {
+  background: linear-gradient(90deg, #2780a8, #5ed0f2);
+}
+
+.city-route-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+
+.city-route-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid rgba(212, 175, 106, 0.28);
+  background: rgba(14, 21, 31, 0.78);
+  color: var(--text-primary);
+  transition: all 0.15s ease;
+}
+
+.city-route-btn.start:hover {
+  border-color: rgba(62, 201, 140, 0.72);
+  background: rgba(62, 201, 140, 0.16);
+  color: #88f5c4;
+}
+
+.city-route-btn.end:hover {
+  border-color: rgba(224, 92, 92, 0.72);
+  background: rgba(224, 92, 92, 0.16);
+  color: #ff9c9c;
+}
+
+.route-dot-a {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: rgba(62, 201, 140, 0.22);
+  border: 1px solid #4ade9d;
+  color: #8df7c8;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.route-dot-b {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: rgba(224, 92, 92, 0.22);
+  border: 1px solid #f06e6e;
+  color: #ffa6a6;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   2-Point Multi-Route Strategic Planner Panel (Top-Left, cleanly above Minimap)
+   ========================================================================== */
+
+.route-panel {
+  position: absolute;
+  top: 68px;
+  left: 14px;
+  z-index: 31;
+  width: 328px;
+  max-height: min(560px, calc(100vh - 306px));
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: fadeSlideDown 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.route-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 9px;
+  background: linear-gradient(180deg, rgba(212, 175, 106, 0.13) 0%, transparent 100%);
+  border-bottom: 1px solid var(--border-brass-soft);
+}
+
+.route-panel-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-serif);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--brass-bright);
+  letter-spacing: 0.06em;
+}
+
+.route-mode-pill {
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  color: #88f5c4;
+  background: rgba(62, 201, 140, 0.16);
+  border: 1px solid rgba(62, 201, 140, 0.42);
+}
+
+.route-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.route-mini-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: all 0.14s ease;
+}
+
+.route-mini-action:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--border-brass-strong);
+  background: rgba(212, 175, 106, 0.14);
+}
+
+.route-mini-action:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.route-endpoints-box {
+  display: flex;
+  align-items: stretch;
+  gap: 7px;
+  padding: 9px 11px;
+  background: rgba(6, 10, 16, 0.48);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.route-endpoints-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.route-endpoint-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(12, 18, 28, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  min-width: 0;
+}
+
+.route-endpoint-row.waiting {
+  border-style: dashed;
+  border-color: rgba(212, 175, 106, 0.52);
+  background: rgba(212, 175, 106, 0.07);
+}
+
+.route-endpoint-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.route-endpoint-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.route-endpoint-placeholder {
+  font-size: 11.5px;
+  color: var(--brass-bright);
+}
+
+.route-endpoint-coords {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.route-swap-btn {
+  width: 28px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: var(--brass-bright);
+  background: rgba(212, 175, 106, 0.12);
+  border: 1px solid rgba(212, 175, 106, 0.30);
+  transition: all 0.15s ease;
+}
+
+.route-swap-btn:hover:not(:disabled) {
+  background: rgba(212, 175, 106, 0.24);
+  border-color: var(--border-brass-strong);
+}
+
+.route-swap-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+.route-cards-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(212, 175, 106, 0.3) transparent;
+}
+
+.route-cards-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.route-cards-list::-webkit-scrollbar-thumb {
+  background: rgba(212, 175, 106, 0.3);
+  border-radius: 99px;
+}
+
+.route-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  flex-shrink: 0;
+  padding: 9px 10px 9px 13px;
+  border-radius: 8px;
+  background: rgba(11, 17, 25, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  text-align: left;
+  transition: all 0.15s ease;
+  overflow: hidden;
+}
+
+.route-card:hover {
+  background: rgba(18, 26, 38, 0.85);
+  border-color: rgba(212, 175, 106, 0.42);
+}
+
+.route-card.selected {
+  background: linear-gradient(135deg, rgba(212, 175, 106, 0.16) 0%, rgba(13, 20, 30, 0.88) 100%);
+  border-color: var(--border-brass-strong);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+
+.route-card-accent {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3.5px;
+}
+
+.route-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.route-card-name-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.route-card-name {
+  font-family: var(--font-serif);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.route-card-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.route-card-selected-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--brass-bright);
+  flex-shrink: 0;
+}
+
+.route-card-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.route-card-metrics strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.route-passes-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.route-pass-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  color: var(--brass-bright);
+  background: rgba(212, 175, 106, 0.13);
+  border: 1px solid rgba(212, 175, 106, 0.30);
+}
+
+.route-card-summary {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.route-empty-guide {
+  padding: 14px 12px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
 /* ==========================================================================
    Loading Curtain & Error Overlay
    ========================================================================== */
@@ -1821,16 +2878,14 @@ button {
   }
 }
 
-@media (max-width: 1180px) {
-  .brand-subtitle {
+@media (max-width: 1520px) {
+  .mode-hotkey {
     display: none;
   }
+}
 
-  .bottom-dock-stack {
-    max-width: calc(100vw - 260px);
-  }
-
-  .mode-hotkey {
+@media (max-width: 1180px) {
+  .brand-subtitle {
     display: none;
   }
 }

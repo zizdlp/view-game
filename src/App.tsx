@@ -6,8 +6,13 @@ import type { QualityMode } from './components/TopBar';
 import { BottomDock } from './components/BottomDock';
 import { Minimap } from './components/Minimap';
 import { InspectorPanel } from './components/InspectorPanel';
+import { CityInspector } from './components/CityInspector';
+import { CityAtlasDrawer } from './components/CityAtlasDrawer';
+import { RoutePanel } from './components/RoutePanel';
+import type { RoutePlannerState } from './components/RoutePanel';
 import { MapLabelsOverlay } from './components/MapLabelsOverlay';
 import type { MapLabelsOverlayHandle } from './components/MapLabelsOverlay';
+import type { CityType, HistoricalCity } from './types/city';
 import type {
   EarthLandmark,
   EngineTelemetry,
@@ -31,6 +36,14 @@ export default function App() {
   const [reliefMultiplier, setReliefMultiplier] = useState(1.0);
   const [sunAzimuth, setSunAzimuth] = useState(308);
   const [showHex, setShowHex] = useState(false);
+  const [showCities, setShowCities] = useState(true);
+  const [showFactions, setShowFactions] = useState(true);
+  const [factionOpacity, setFactionOpacity] = useState(0.68);
+  const [highlightedFactionId, setHighlightedFactionId] = useState<string | null>(
+    null
+  );
+  const [cityTypeFilter, setCityTypeFilter] = useState<CityType | 'all'>('all');
+  const [atlasOpen, setAtlasOpen] = useState(false);
   const [hexScale, setHexScale] = useState<HexGridScale>('auto');
   const [qualityMode, setQualityMode] = useState<QualityMode>('high');
   const [showLandmarks, setShowLandmarks] = useState(true);
@@ -39,6 +52,17 @@ export default function App() {
 
   const [hoverTerrain, setHoverTerrain] = useState<TerrainInfo | null>(null);
   const [selectedTerrain, setSelectedTerrain] = useState<TerrainInfo | null>(null);
+  const [hoveredCity, setHoveredCity] = useState<HistoricalCity | null>(null);
+  const [selectedCity, setSelectedCity] = useState<HistoricalCity | null>(null);
+  const [routeState, setRouteState] = useState<RoutePlannerState>({
+    active: false,
+    start: null,
+    end: null,
+    routes: [],
+    selectedRouteId: null,
+  });
+  const routeStateRef = useRef<RoutePlannerState>(routeState);
+  routeStateRef.current = routeState;
   const [telemetry, setTelemetry] = useState<EngineTelemetry | null>(null);
   const [reconPins, setReconPins] = useState<ReconPin[]>([]);
 
@@ -73,6 +97,27 @@ export default function App() {
         onSelectTerrain: (info) => {
           if (!cancelled) {
             setSelectedTerrain(info);
+            if (info) {
+              setSelectedCity(null);
+            }
+          }
+        },
+        onHoverCity: (city) => {
+          if (!cancelled) {
+            setHoveredCity(city);
+          }
+        },
+        onSelectCity: (city) => {
+          if (!cancelled) {
+            setSelectedCity(city);
+            if (city) {
+              setSelectedTerrain(null);
+            }
+          }
+        },
+        onRouteStateChange: (nextRouteState) => {
+          if (!cancelled) {
+            setRouteState(nextRouteState);
           }
         },
         onTelemetry: (t) => {
@@ -80,9 +125,9 @@ export default function App() {
             setTelemetry(t);
           }
         },
-        onProjectLabels: (landmarks, pins) => {
+        onProjectLabels: (landmarks, pins, cities, factions) => {
           if (!cancelled) {
-            labelsRef.current?.updatePositions(landmarks, pins);
+            labelsRef.current?.updatePositions(landmarks, pins, cities, factions);
           }
         },
       });
@@ -127,6 +172,26 @@ export default function App() {
   }, [showHex, loaded]);
 
   useEffect(() => {
+    sceneRef.current?.setShowCities(showCities);
+  }, [showCities, loaded]);
+
+  useEffect(() => {
+    sceneRef.current?.setShowFactions(showFactions);
+  }, [showFactions, loaded]);
+
+  useEffect(() => {
+    sceneRef.current?.setFactionOpacity(factionOpacity);
+  }, [factionOpacity, loaded]);
+
+  useEffect(() => {
+    sceneRef.current?.setHighlightedFactionId(highlightedFactionId);
+  }, [highlightedFactionId, loaded]);
+
+  useEffect(() => {
+    sceneRef.current?.setCityTypeFilter(cityTypeFilter);
+  }, [cityTypeFilter, loaded]);
+
+  useEffect(() => {
     sceneRef.current?.setHexScale(hexScale);
   }, [hexScale, loaded]);
 
@@ -146,7 +211,7 @@ export default function App() {
     sceneRef.current?.setReconPins(reconPins);
   }, [reconPins, loaded]);
 
-  // Global keyboard shortcuts (1-4, H, V, R, Escape)
+  // Global keyboard shortcuts (1-4, H, C, V, R, Escape)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -178,6 +243,21 @@ export default function App() {
         case 'H':
           setShowHex((v) => !v);
           break;
+        case 'c':
+        case 'C':
+          setShowCities((v) => !v);
+          break;
+        case 'f':
+        case 'F':
+          setShowFactions((v) => !v);
+          break;
+        case 'p':
+        case 'P': {
+          const next = !routeStateRef.current.active;
+          if (next) setAtlasOpen(false);
+          sceneRef.current?.setRouteMode(next);
+          break;
+        }
         case 'v':
         case 'V':
           sceneRef.current?.togglePitchPreset();
@@ -188,7 +268,13 @@ export default function App() {
           break;
         case 'Escape':
           setSelectedTerrain(null);
+          setSelectedCity(null);
+          setHighlightedFactionId(null);
           sceneRef.current?.clearSelection();
+          sceneRef.current?.selectCity(null);
+          if (routeStateRef.current.active) {
+            sceneRef.current?.setRouteMode(false);
+          }
           break;
         default:
           break;
@@ -212,6 +298,8 @@ export default function App() {
 
   const handleSelectLandmark = useCallback((lm: EarthLandmark) => {
     setActiveTheaterId(null);
+    setSelectedCity(null);
+    sceneRef.current?.selectCity(null);
     sceneRef.current?.flyTo({
       lat: lm.lat,
       lon: lm.lon,
@@ -220,6 +308,89 @@ export default function App() {
       yawDeg: lm.focusYawDeg,
     });
     sceneRef.current?.selectAtLatLon(lm.lat, lm.lon);
+  }, []);
+
+  const handleFlyToCityById = useCallback((cityId: string) => {
+    setActiveTheaterId(null);
+    setShowCities(true);
+    sceneRef.current?.setShowCities(true);
+    sceneRef.current?.flyToCity(cityId);
+  }, []);
+
+  const handleClickCityLabel = useCallback(
+    (cityId: string) => {
+      const rs = routeStateRef.current;
+      if (rs.active) {
+        const slot: 'start' | 'end' =
+          !rs.start || (rs.start && rs.end) ? 'start' : 'end';
+        setSelectedCity(null);
+        sceneRef.current?.selectCity(null);
+        sceneRef.current?.setRoutePointFromCity(slot, cityId);
+        return;
+      }
+      handleFlyToCityById(cityId);
+    },
+    [handleFlyToCityById]
+  );
+
+  const handleSelectCityFromAtlas = useCallback(
+    (city: HistoricalCity) => {
+      const rs = routeStateRef.current;
+      if (rs.active) {
+        const slot: 'start' | 'end' =
+          !rs.start || (rs.start && rs.end) ? 'start' : 'end';
+        setSelectedCity(null);
+        sceneRef.current?.selectCity(null);
+        sceneRef.current?.setRoutePointFromCity(slot, city.id);
+        if (slot === 'end') {
+          setAtlasOpen(false);
+        }
+        return;
+      }
+      handleFlyToCityById(city.id);
+    },
+    [handleFlyToCityById]
+  );
+
+  const handleSetRoutePointFromCity = useCallback(
+    (slot: 'start' | 'end', cityId: string) => {
+      setAtlasOpen(false);
+      setSelectedCity(null);
+      sceneRef.current?.selectCity(null);
+      sceneRef.current?.setRouteMode(true);
+      sceneRef.current?.setRoutePointFromCity(slot, cityId);
+    },
+    []
+  );
+
+  const handleToggleRouteMode = useCallback(() => {
+    const next = !routeStateRef.current.active;
+    if (next) {
+      setAtlasOpen(false);
+    }
+    sceneRef.current?.setRouteMode(next);
+  }, []);
+
+  const handleSelectRoute = useCallback((routeId: string) => {
+    sceneRef.current?.selectRoute(routeId);
+  }, []);
+
+  const handleSwapRouteEndpoints = useCallback(() => {
+    sceneRef.current?.swapRouteEndpoints();
+  }, []);
+
+  const handleClearRoutes = useCallback(() => {
+    sceneRef.current?.clearRoutes();
+  }, []);
+
+  const handleCloseRoutePanel = useCallback(() => {
+    sceneRef.current?.clearRoutes();
+    sceneRef.current?.setRouteMode(false);
+  }, []);
+
+  const handleCloseCityInspector = useCallback(() => {
+    setSelectedCity(null);
+    sceneRef.current?.selectCity(null);
   }, []);
 
   const handleMinimapNavigate = useCallback((lat: number, lon: number) => {
@@ -265,6 +436,8 @@ export default function App() {
 
   const handleFlyToPin = useCallback((pin: ReconPin) => {
     setActiveTheaterId(null);
+    setSelectedCity(null);
+    sceneRef.current?.selectCity(null);
     sceneRef.current?.flyTo({
       lat: pin.lat,
       lon: pin.lon,
@@ -276,6 +449,30 @@ export default function App() {
 
   const handleToggleHex = useCallback(() => {
     setShowHex((v) => !v);
+  }, []);
+
+  const handleToggleCities = useCallback(() => {
+    setShowCities((v) => !v);
+  }, []);
+
+  const handleToggleFactions = useCallback(() => {
+    setShowFactions((v) => !v);
+  }, []);
+
+  const handleFlyToFaction = useCallback((factionId: string) => {
+    setActiveTheaterId(null);
+    setShowFactions(true);
+    setHighlightedFactionId(factionId);
+    sceneRef.current?.setShowFactions(true);
+    sceneRef.current?.flyToFaction(factionId);
+  }, []);
+
+  const handleToggleAtlas = useCallback(() => {
+    setAtlasOpen((v) => !v);
+  }, []);
+
+  const handleCloseAtlas = useCallback(() => {
+    setAtlasOpen(false);
   }, []);
 
   const handleToggleLandmarks = useCallback(() => {
@@ -310,15 +507,18 @@ export default function App() {
       {/* Subtle Framing Vignette */}
       <div className="viewport-vignette" aria-hidden="true" />
 
-      {/* 60 FPS Imperative Map Labels & Pass Shields Overlay */}
+      {/* 60 FPS Imperative Map Labels, 1400 AD Cities, Factions & Pass Shields Overlay */}
       <MapLabelsOverlay
         ref={labelsRef}
         reconPins={reconPins}
+        selectedCityId={selectedCity?.id ?? null}
+        highlightedFactionId={highlightedFactionId}
         onSelectLandmark={handleSelectLandmark}
         onSelectPin={handleFlyToPin}
+        onSelectCity={handleClickCityLabel}
       />
 
-      {/* Grand-Strategy Translucent Obsidian & Brass HUD Layer */}
+      {/* Grand-Strategy Obsidian & Brass HUD Layer */}
       <div className="hud-layer">
         <TopBar
           activeTheaterId={activeTheaterId}
@@ -329,13 +529,41 @@ export default function App() {
           cachedTiles={telemetry?.cachedTiles ?? 0}
           reliefMultiplier={reliefMultiplier}
           sunAzimuth={sunAzimuth}
+          factionOpacity={factionOpacity}
           hexScale={hexScale}
           qualityMode={qualityMode}
+          atlasOpen={atlasOpen}
+          hasActiveCityFilter={cityTypeFilter !== 'all'}
+          onToggleAtlas={handleToggleAtlas}
           onSelectTheater={handleSelectTheater}
           onReliefChange={setReliefMultiplier}
           onSunAzimuthChange={setSunAzimuth}
+          onFactionOpacityChange={setFactionOpacity}
           onHexScaleChange={setHexScale}
           onQualityModeChange={setQualityMode}
+        />
+
+        <CityAtlasDrawer
+          open={atlasOpen}
+          selectedCityId={selectedCity?.id ?? null}
+          cityTypeFilter={cityTypeFilter}
+          showFactions={showFactions}
+          highlightedFactionId={highlightedFactionId}
+          onCityTypeFilterChange={setCityTypeFilter}
+          onSelectCity={handleSelectCityFromAtlas}
+          onHighlightFaction={setHighlightedFactionId}
+          onFlyToFaction={handleFlyToFaction}
+          onToggleFactions={handleToggleFactions}
+          onClose={handleCloseAtlas}
+        />
+
+        <RoutePanel
+          state={routeState}
+          hiddenByAtlas={atlasOpen}
+          onSelectRoute={handleSelectRoute}
+          onSwapEndpoints={handleSwapRouteEndpoints}
+          onClear={handleClearRoutes}
+          onClose={handleCloseRoutePanel}
         />
 
         <Minimap
@@ -349,12 +577,20 @@ export default function App() {
         <BottomDock
           mapMode={mapMode}
           showHex={showHex}
+          showCities={showCities}
+          showFactions={showFactions}
+          routeMode={routeState.active}
+          hasRoutes={routeState.routes.length > 0}
           showLandmarks={showLandmarks}
           showPasses={showPasses}
           hoverTerrain={hoverTerrain}
+          hoveredCity={hoveredCity}
           telemetry={telemetry}
           onMapModeChange={setMapMode}
           onToggleHex={handleToggleHex}
+          onToggleCities={handleToggleCities}
+          onToggleFactions={handleToggleFactions}
+          onToggleRouteMode={handleToggleRouteMode}
           onToggleLandmarks={handleToggleLandmarks}
           onTogglePasses={handleTogglePasses}
           onTogglePitchPreset={handleTogglePitchPreset}
@@ -363,14 +599,23 @@ export default function App() {
           onZoomOut={handleZoomOut}
         />
 
-        <InspectorPanel
-          terrain={selectedTerrain}
-          reconPins={reconPins}
-          onClose={handleCloseInspector}
-          onAddPin={handleAddReconPin}
-          onRemovePin={handleRemoveReconPin}
-          onFlyToPin={handleFlyToPin}
-        />
+        {selectedCity ? (
+          <CityInspector
+            city={selectedCity}
+            onClose={handleCloseCityInspector}
+            onInspectCloseUp={handleFlyToCityById}
+            onSetRoutePoint={handleSetRoutePointFromCity}
+          />
+        ) : (
+          <InspectorPanel
+            terrain={selectedTerrain}
+            reconPins={reconPins}
+            onClose={handleCloseInspector}
+            onAddPin={handleAddReconPin}
+            onRemovePin={handleRemoveReconPin}
+            onFlyToPin={handleFlyToPin}
+          />
+        )}
       </div>
 
       {/* Smooth Cartographic Loading Curtain */}
@@ -384,7 +629,7 @@ export default function App() {
         </div>
         <div className="loading-title">山河纪</div>
         <div className="loading-sub">
-          TERRA STRATEGIA · 正在加载真实地球 3D 高程与精致地貌…
+          TERRA STRATEGIA · 正在加载 1400 年真实地球 3D 高程、地貌与名城…
         </div>
       </div>
 

@@ -15,6 +15,14 @@ export interface TerrainRenderSettings {
   hasSelected: boolean;
   cameraPos: THREE.Vector3;
   fogColor: THREE.Color;
+  showFactions?: boolean;
+  factionOpacity?: number;
+  highlightedFactionNumId?: number;
+}
+
+export interface FactionTexturePair {
+  maskTexture: THREE.Texture;
+  paletteTexture: THREE.Texture;
 }
 
 export interface SharedTerrainUniforms {
@@ -32,12 +40,17 @@ export interface SharedTerrainUniforms {
   uCamPos: { value: THREE.Vector3 };
   uCamAlt: { value: number };
   uFogColor: { value: THREE.Color };
+  uShowFactions: { value: number };
+  uFactionOpacity: { value: number };
+  uHighlightFactionId: { value: number };
   uBiomeTex: { value: THREE.Texture };
   uAlbedoTex: { value: THREE.Texture };
   uRockDetailTex: { value: THREE.Texture };
   uForestDetailTex: { value: THREE.Texture };
   uDesertDetailTex: { value: THREE.Texture };
   uPlainsDetailTex: { value: THREE.Texture };
+  uFactionMaskTex: { value: THREE.Texture };
+  uFactionPaletteTex: { value: THREE.Texture };
 }
 
 export function mapModeToInt(mode: MapMode): number {
@@ -206,6 +219,9 @@ uniform float uHasSelected;
 uniform vec3 uCamPos;
 uniform float uCamAlt;
 uniform vec3 uFogColor;
+uniform float uShowFactions;
+uniform float uFactionOpacity;
+uniform float uHighlightFactionId;
 
 uniform sampler2D uDemTex;
 uniform float uDemTexSize;
@@ -216,6 +232,8 @@ uniform sampler2D uRockDetailTex;
 uniform sampler2D uForestDetailTex;
 uniform sampler2D uDesertDetailTex;
 uniform sampler2D uPlainsDetailTex;
+uniform sampler2D uFactionMaskTex;
+uniform sampler2D uFactionPaletteTex;
 
 varying vec3 vWorldPos;
 varying vec3 vSphereNormal;
@@ -645,6 +663,60 @@ void main() {
                      + vec3(1.0, 0.96, 0.90) * lSpec;
         landLin = mix(landLin, lakeLin, lakeWaterMask * 0.94);
       }
+      // 1400 AD Faction Sphere-of-Influence Overlay Mask (CK3 / EU4 / Civ VII style!)
+      // Clipped strictly to exact Z11 coastlines & outside lakes, preserving full 3D mountain hillshade!
+      if (uShowFactions > 0.5 && uFactionOpacity > 0.01 && lakeWaterMask < 0.55) {
+        vec4 fm = texture2D(uFactionMaskTex, vMercUV);
+        float fId = floor(fm.r * 255.0 + 0.5);
+        if (fId > 0.5 && fm.a > 0.5) {
+          vec3 fColSRGB = texture2D(uFactionPaletteTex, vec2((fId + 0.5) / 64.0, 0.5)).rgb;
+          vec3 fColLin = toLinear(fColSRGB);
+
+          // Manual bilinear smooth on border glow (G) & crisp frontier outline (B) only near borders (<5% pixels)
+          float glowBand = fm.g;
+          float borderLine = fm.b;
+          if (glowBand > 0.01 || borderLine > 0.01) {
+            vec2 fCoord = vMercUV * 2048.0 - 0.5;
+            vec2 fi0 = floor(fCoord);
+            vec2 ff = fract(fCoord);
+            float inv2k = 1.0 / 2048.0;
+            float fx0 = mod(fi0.x + 2048.0, 2048.0);
+            float fx1 = mod(fi0.x + 1.0 + 2048.0, 2048.0);
+            float fy0 = clamp(fi0.y, 0.0, 2047.0);
+            float fy1 = clamp(fi0.y + 1.0, 0.0, 2047.0);
+            vec2 gb00 = texture2D(uFactionMaskTex, (vec2(fx0, fy0) + 0.5) * inv2k).gb;
+            vec2 gb10 = texture2D(uFactionMaskTex, (vec2(fx1, fy0) + 0.5) * inv2k).gb;
+            vec2 gb01 = texture2D(uFactionMaskTex, (vec2(fx0, fy1) + 0.5) * inv2k).gb;
+            vec2 gb11 = texture2D(uFactionMaskTex, (vec2(fx1, fy1) + 0.5) * inv2k).gb;
+            vec2 gbSmooth = mix(mix(gb00, gb10, ff.x), mix(gb01, gb11, ff.x), ff.y);
+            glowBand = gbSmooth.x;
+            borderLine = gbSmooth.y;
+          }
+
+          // Highlight boost if player selected/hovered this empire in 1400 Factions Atlas
+          float hasHL = step(0.5, uHighlightFactionId);
+          float isMatch = 1.0 - step(0.5, abs(fId - uHighlightFactionId));
+          float hlMult = mix(1.0, mix(0.48, 1.48, isMatch), hasHL);
+
+          // Gently ease interior tint when diving ultra-close onto Z11 cities so PBR rocks/meadows shine
+          float closeEase = mix(0.68, 1.0, smoothstep(1.5, 14.0, uCamAlt));
+          float op = clamp(uFactionOpacity * hlMult, 0.0, 1.25);
+
+          // Preserve 3D mountain hillshade & valley AO right underneath the imperial territory tint!
+          float reliefLum = clamp(dot(landLin, vec3(0.299, 0.587, 0.114)) * 2.15, 0.18, 1.45);
+          vec3 tintedRelief = fColLin * reliefLum;
+
+          float interiorW = clamp(0.17 * op * closeEase, 0.0, 0.34);
+          float innerGlowW = clamp(glowBand * 0.42 * op, 0.0, 0.68);
+          vec3 borderHue = mix(fColLin * 0.42, vec3(0.95, 0.78, 0.36), isMatch * hasHL * 0.55 + 0.18);
+          float borderW = clamp(borderLine * 0.80 * clamp(uFactionOpacity * 1.25, 0.0, 1.0) * mix(1.0, mix(0.60, 1.35, isMatch), hasHL), 0.0, 0.90);
+
+          float landClean = (1.0 - lakeWaterMask);
+          landLin = mix(landLin, tintedRelief, interiorW * landClean);
+          landLin = mix(landLin, mix(tintedRelief, fColLin * (0.45 + 0.55 * globeDay), 0.42), innerGlowW * landClean);
+          landLin = mix(landLin, borderHue * (0.35 + 0.75 * globeDay), borderW * landClean);
+        }
+      }
     }
 
     // 2) Jewel-Like Bathymetric Ocean (silky animated dual-layer swells, turquoise shelves, crisp surf)
@@ -899,10 +971,37 @@ void main() {
 }
 `;
 
+let _fallbackMaskTex: THREE.DataTexture | null = null;
+let _fallbackPaletteTex: THREE.DataTexture | null = null;
+
+function getFallbackFactionTextures(): FactionTexturePair {
+  if (!_fallbackMaskTex) {
+    _fallbackMaskTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1, THREE.RGBAFormat);
+    _fallbackMaskTex.flipY = false;
+    _fallbackMaskTex.minFilter = THREE.NearestFilter;
+    _fallbackMaskTex.magFilter = THREE.NearestFilter;
+    _fallbackMaskTex.generateMipmaps = false;
+    _fallbackMaskTex.colorSpace = THREE.NoColorSpace;
+    _fallbackMaskTex.needsUpdate = true;
+  }
+  if (!_fallbackPaletteTex) {
+    _fallbackPaletteTex = new THREE.DataTexture(new Uint8Array(64 * 4), 64, 1, THREE.RGBAFormat);
+    _fallbackPaletteTex.flipY = false;
+    _fallbackPaletteTex.minFilter = THREE.NearestFilter;
+    _fallbackPaletteTex.magFilter = THREE.NearestFilter;
+    _fallbackPaletteTex.generateMipmaps = false;
+    _fallbackPaletteTex.colorSpace = THREE.NoColorSpace;
+    _fallbackPaletteTex.needsUpdate = true;
+  }
+  return { maskTexture: _fallbackMaskTex, paletteTexture: _fallbackPaletteTex };
+}
+
 export function createSharedTerrainUniforms(
   store: TerrainDataStore,
-  details: TerrainDetailTextureSet
+  details: TerrainDetailTextureSet,
+  factions?: FactionTexturePair
 ): SharedTerrainUniforms {
+  const factionTex = factions ?? getFallbackFactionTextures();
   return {
     uTime: { value: 0 },
     uHeightScale: { value: 0.0001 },
@@ -918,12 +1017,17 @@ export function createSharedTerrainUniforms(
     uCamPos: { value: new THREE.Vector3(0, 120, 180) },
     uCamAlt: { value: 168 },
     uFogColor: { value: new THREE.Color(0x0c1726) },
+    uShowFactions: { value: 0 },
+    uFactionOpacity: { value: 0.68 },
+    uHighlightFactionId: { value: 0 },
     uBiomeTex: { value: store.getSafeBiomeTexture() },
     uAlbedoTex: { value: store.getSafeAlbedoTexture() },
     uRockDetailTex: { value: details.rockDetailTex },
     uForestDetailTex: { value: details.forestDetailTex },
     uDesertDetailTex: { value: details.desertDetailTex },
     uPlainsDetailTex: { value: details.plainsDetailTex },
+    uFactionMaskTex: { value: factionTex.maskTexture },
+    uFactionPaletteTex: { value: factionTex.paletteTexture },
   };
 }
 
@@ -949,6 +1053,9 @@ export function updateSharedTerrainUniforms(
   shared.uCamPos.value.copy(settings.cameraPos);
   shared.uCamAlt.value = Math.max(cameraAltitude, 0.05);
   shared.uFogColor.value.copy(settings.fogColor);
+  shared.uShowFactions.value = settings.showFactions ? 1 : 0;
+  shared.uFactionOpacity.value = settings.factionOpacity ?? 0.68;
+  shared.uHighlightFactionId.value = settings.highlightedFactionNumId ?? 0;
   shared.uBiomeTex.value = store.getSafeBiomeTexture();
   shared.uAlbedoTex.value = store.getSafeAlbedoTexture();
 }
@@ -979,12 +1086,17 @@ export function createTileTerrainMaterial(
       uCamPos: shared.uCamPos,
       uCamAlt: shared.uCamAlt,
       uFogColor: shared.uFogColor,
+      uShowFactions: shared.uShowFactions,
+      uFactionOpacity: shared.uFactionOpacity,
+      uHighlightFactionId: shared.uHighlightFactionId,
       uBiomeTex: shared.uBiomeTex,
       uAlbedoTex: shared.uAlbedoTex,
       uRockDetailTex: shared.uRockDetailTex,
       uForestDetailTex: shared.uForestDetailTex,
       uDesertDetailTex: shared.uDesertDetailTex,
       uPlainsDetailTex: shared.uPlainsDetailTex,
+      uFactionMaskTex: shared.uFactionMaskTex,
+      uFactionPaletteTex: shared.uFactionPaletteTex,
 
       uTileUvRect: { value: new THREE.Vector4(0, 0, 0.25, 0.25) },
       uTileCenter: { value: new THREE.Vector3(0, 0, GLOBE_RADIUS) },

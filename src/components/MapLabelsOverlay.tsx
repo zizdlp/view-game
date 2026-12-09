@@ -1,20 +1,29 @@
 import { forwardRef, memo, useImperativeHandle, useRef } from 'react';
+import type { CSSProperties } from 'react';
 import { Flag, Shield, Waves } from 'lucide-react';
+import { ALL_CITIES } from '../data/cities';
+import { FACTIONS_1400 } from '../data/factions1400';
 import { EARTH_LANDMARKS } from '../data/landmarks';
 import type { ProjectedLabel } from '../engine/EarthScene';
+import { CITY_TYPE_META } from '../types/city';
 import type { EarthLandmark, ReconPin } from '../types/terrain';
 
 export interface MapLabelsOverlayHandle {
   updatePositions: (
     landmarks: ProjectedLabel[],
-    pins: ProjectedLabel[]
+    pins: ProjectedLabel[],
+    cities?: ProjectedLabel[],
+    factions?: ProjectedLabel[]
   ) => void;
 }
 
 interface MapLabelsOverlayProps {
   reconPins: ReconPin[];
+  selectedCityId: string | null;
+  highlightedFactionId: string | null;
   onSelectLandmark: (landmark: EarthLandmark) => void;
   onSelectPin: (pin: ReconPin) => void;
+  onSelectCity: (cityId: string) => void;
 }
 
 interface LabelDomCache {
@@ -40,12 +49,17 @@ function applyProjectedBatch(
 
     let st = cache.get(item.id);
     if (!st) {
-      st = { vis: false, qx: -999999, qy: -999999, qop: -1 };
+      st = {
+        vis: el.style.visibility === 'visible',
+        qx: -999999,
+        qy: -999999,
+        qop: -1,
+      };
       cache.set(item.id, st);
     }
 
     if (!item.visible || item.opacity <= 0.01) {
-      if (st.vis) {
+      if (st.vis || el.style.visibility === 'visible') {
         st.vis = false;
         st.qop = 0;
         el.style.visibility = 'hidden';
@@ -76,9 +90,14 @@ function applyProjectedBatch(
   nodes.forEach((el, id) => {
     if (seen.has(id)) return;
     const st = cache.get(id);
-    if (st && st.vis) {
-      st.vis = false;
-      st.qop = 0;
+    const isVis = st ? st.vis : el.style.visibility === 'visible';
+    if (isVis || el.style.visibility === 'visible') {
+      if (st) {
+        st.vis = false;
+        st.qop = 0;
+      } else {
+        cache.set(id, { vis: false, qx: -999999, qy: -999999, qop: 0 });
+      }
       el.style.visibility = 'hidden';
       el.style.opacity = '0';
     }
@@ -88,17 +107,37 @@ function applyProjectedBatch(
 const MapLabelsOverlayInner = forwardRef<
   MapLabelsOverlayHandle,
   MapLabelsOverlayProps
->(function MapLabelsOverlay({ reconPins, onSelectLandmark, onSelectPin }, ref) {
+>(function MapLabelsOverlay(
+  {
+    reconPins,
+    selectedCityId,
+    highlightedFactionId,
+    onSelectLandmark,
+    onSelectPin,
+    onSelectCity,
+  },
+  ref
+) {
   const landmarkNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const pinNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const cityNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const factionNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+
   const landmarkCacheRef = useRef<Map<string, LabelDomCache>>(new Map());
   const pinCacheRef = useRef<Map<string, LabelDomCache>>(new Map());
+  const cityCacheRef = useRef<Map<string, LabelDomCache>>(new Map());
+  const factionCacheRef = useRef<Map<string, LabelDomCache>>(new Map());
   const seenIdsRef = useRef<Set<string>>(new Set());
 
   useImperativeHandle(
     ref,
     () => ({
-      updatePositions(landmarks: ProjectedLabel[], pins: ProjectedLabel[]) {
+      updatePositions(
+        landmarks: ProjectedLabel[],
+        pins: ProjectedLabel[],
+        cities: ProjectedLabel[] = [],
+        factions: ProjectedLabel[] = []
+      ) {
         applyProjectedBatch(
           landmarks,
           landmarkNodesRef.current,
@@ -111,6 +150,18 @@ const MapLabelsOverlayInner = forwardRef<
           pinCacheRef.current,
           seenIdsRef.current
         );
+        applyProjectedBatch(
+          cities,
+          cityNodesRef.current,
+          cityCacheRef.current,
+          seenIdsRef.current
+        );
+        applyProjectedBatch(
+          factions,
+          factionNodesRef.current,
+          factionCacheRef.current,
+          seenIdsRef.current
+        );
       },
     }),
     []
@@ -118,6 +169,43 @@ const MapLabelsOverlayInner = forwardRef<
 
   return (
     <div className="map-labels-layer" aria-hidden="false">
+      {/* 1400 AD Cartographic Empire Titles (non-blocking pointer-events: none) */}
+      {FACTIONS_1400.map((faction) => {
+        const isHighlighted = highlightedFactionId === faction.id;
+        return (
+          <div
+            key={faction.id}
+            className="map-label-anchor"
+            ref={(el) => {
+              if (el) {
+                factionNodesRef.current.set(faction.id, el);
+              } else {
+                factionNodesRef.current.delete(faction.id);
+              }
+            }}
+          >
+            <div
+              className={`map-faction-title${isHighlighted ? ' highlighted' : ''}`}
+              style={
+                {
+                  '--faction-glow': `${faction.colorHex}aa`,
+                } as CSSProperties
+              }
+              aria-hidden="true"
+            >
+              <span>{faction.nameZh}</span>
+              <span
+                className="map-faction-underline"
+                style={{
+                  backgroundColor: faction.colorHex,
+                  color: faction.colorHex,
+                }}
+              />
+            </div>
+          </div>
+        );
+      })}
+
       {/* Geographic Landmarks & Strategic Passes */}
       {EARTH_LANDMARKS.map((lm) => (
         <div
@@ -128,7 +216,6 @@ const MapLabelsOverlayInner = forwardRef<
               landmarkNodesRef.current.set(lm.id, el);
             } else {
               landmarkNodesRef.current.delete(lm.id);
-              landmarkCacheRef.current.delete(lm.id);
             }
           }}
         >
@@ -162,6 +249,47 @@ const MapLabelsOverlayInner = forwardRef<
         </div>
       ))}
 
+      {/* 1400 AD Historical 3D City Labels */}
+      {ALL_CITIES.map((city) => {
+        const meta = CITY_TYPE_META[city.type];
+        const showModern =
+          Boolean(city.modernNameZh) && city.modernNameZh !== city.nameZh;
+        const isSelected = selectedCityId === city.id;
+
+        return (
+          <div
+            key={city.id}
+            className="map-label-anchor"
+            ref={(el) => {
+              if (el) {
+                cityNodesRef.current.set(city.id, el);
+              } else {
+                cityNodesRef.current.delete(city.id);
+              }
+            }}
+          >
+            <button
+              type="button"
+              className={`map-label-chip cat-city tier-${city.tier}${
+                isSelected ? ' selected' : ''
+              }`}
+              title={`${city.nameZh}${showModern ? ` (今${city.modernNameZh})` : ''} · ${meta.labelZh} · 1400年 ${city.faction1400Zh}`}
+              onClick={() => onSelectCity(city.id)}
+            >
+              <span
+                className="city-label-dot"
+                style={{
+                  backgroundColor: meta.color,
+                  color: meta.color,
+                }}
+                aria-hidden="true"
+              />
+              <span>{city.nameZh}</span>
+            </button>
+          </div>
+        );
+      })}
+
       {/* User-Marked Recon Pass Beacons */}
       {reconPins.map((pin) => (
         <div
@@ -172,7 +300,6 @@ const MapLabelsOverlayInner = forwardRef<
               pinNodesRef.current.set(pin.id, el);
             } else {
               pinNodesRef.current.delete(pin.id);
-              pinCacheRef.current.delete(pin.id);
             }
           }}
         >

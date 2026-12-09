@@ -5,6 +5,9 @@ import {
   ShieldAlert,
   Mountain,
   Hexagon,
+  Castle,
+  Flag,
+  Waypoints,
   Tag,
   Landmark,
   Box,
@@ -13,6 +16,8 @@ import {
   Minus,
 } from 'lucide-react';
 import { formatLonLat } from '../engine/geo';
+import { CITY_TYPE_META } from '../types/city';
+import type { HistoricalCity } from '../types/city';
 import type {
   EngineTelemetry,
   MapMode,
@@ -22,12 +27,20 @@ import type {
 interface BottomDockProps {
   mapMode: MapMode;
   showHex: boolean;
+  showCities: boolean;
+  showFactions: boolean;
+  routeMode: boolean;
+  hasRoutes: boolean;
   showLandmarks: boolean;
   showPasses: boolean;
   hoverTerrain: TerrainInfo | null;
+  hoveredCity: HistoricalCity | null;
   telemetry: EngineTelemetry | null;
   onMapModeChange: (mode: MapMode) => void;
   onToggleHex: () => void;
+  onToggleCities: () => void;
+  onToggleFactions: () => void;
+  onToggleRouteMode: () => void;
   onToggleLandmarks: () => void;
   onTogglePasses: () => void;
   onTogglePitchPreset: () => void;
@@ -137,12 +150,20 @@ function formatHexSpacing(km: number | undefined): string {
 export const BottomDock = memo(function BottomDock({
   mapMode,
   showHex,
+  showCities,
+  showFactions,
+  routeMode,
+  hasRoutes,
   showLandmarks,
   showPasses,
   hoverTerrain,
+  hoveredCity,
   telemetry,
   onMapModeChange,
   onToggleHex,
+  onToggleCities,
+  onToggleFactions,
+  onToggleRouteMode,
   onToggleLandmarks,
   onTogglePasses,
   onTogglePitchPreset,
@@ -163,6 +184,19 @@ export const BottomDock = memo(function BottomDock({
       {/* Live Cursor Telemetry + Real-Time Dynamic Scale Bar */}
       <div className="telemetry-strip hud-interactive">
         <div className="telemetry-cursor-group">
+          {hoveredCity && (
+            <span className="telemetry-city-pill">
+              <span
+                className="telemetry-city-dot"
+                style={{ backgroundColor: CITY_TYPE_META[hoveredCity.type].color }}
+              />
+              <span>{hoveredCity.nameZh}</span>
+              <span className="telemetry-city-sub">
+                · {CITY_TYPE_META[hoveredCity.type].shortZh} ·{' '}
+                {hoveredCity.faction1400Zh}
+              </span>
+            </span>
+          )}
           {hoverTerrain ? (
             <>
               <span
@@ -258,6 +292,39 @@ export const BottomDock = memo(function BottomDock({
 
           <button
             type="button"
+            className={`dock-tool-btn${showCities ? ' active' : ''}`}
+            title="显示/隐藏 1400 年 3D 城池与名城标牌 (快捷键 C)"
+            aria-pressed={showCities}
+            onClick={onToggleCities}
+          >
+            <Castle size={14} />
+            <span>城池</span>
+          </button>
+
+          <button
+            type="button"
+            className={`dock-tool-btn${showFactions ? ' active' : ''}`}
+            title="显示/隐藏 1400 年历史势力范围遮罩图层与疆域国号 (快捷键 F)"
+            aria-pressed={showFactions}
+            onClick={onToggleFactions}
+          >
+            <Flag size={13} />
+            <span>势力</span>
+          </button>
+
+          <button
+            type="button"
+            className={`dock-tool-btn${routeMode || hasRoutes ? ' active' : ''}`}
+            title="两点多路线战略规划：点选两地生成多条行军/海运路线 (快捷键 P)"
+            aria-pressed={routeMode}
+            onClick={onToggleRouteMode}
+          >
+            <Waypoints size={14} />
+            <span>路线</span>
+          </button>
+
+          <button
+            type="button"
             className={`dock-tool-btn${showLandmarks ? ' active' : ''}`}
             title="显示/隐藏山脉、平原、沙漠与林海地名"
             aria-pressed={showLandmarks}
@@ -289,7 +356,7 @@ export const BottomDock = memo(function BottomDock({
             onClick={onTogglePitchPreset}
           >
             <Box size={14} />
-            <span>{isTopDown ? '2D俯视' : '3D斜视'}</span>
+            <span>{isTopDown ? '2D' : '3D'}</span>
           </button>
 
           <button

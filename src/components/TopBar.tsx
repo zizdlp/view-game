@@ -2,8 +2,10 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import {
   Compass,
+  Flag,
   Gauge,
   Loader2,
+  ScrollText,
   SlidersHorizontal,
   Sun,
   Mountain,
@@ -24,11 +26,16 @@ interface TopBarProps {
   cachedTiles: number;
   reliefMultiplier: number;
   sunAzimuth: number;
+  factionOpacity: number;
   hexScale: HexGridScale;
   qualityMode: QualityMode;
+  atlasOpen: boolean;
+  hasActiveCityFilter: boolean;
+  onToggleAtlas: () => void;
   onSelectTheater: (preset: TheaterPreset) => void;
   onReliefChange: (v: number) => void;
   onSunAzimuthChange: (deg: number) => void;
+  onFactionOpacityChange: (v: number) => void;
   onHexScaleChange: (scale: HexGridScale) => void;
   onQualityModeChange: (mode: QualityMode) => void;
 }
@@ -60,11 +67,16 @@ export const TopBar = memo(function TopBar({
   cachedTiles,
   reliefMultiplier,
   sunAzimuth,
+  factionOpacity,
   hexScale,
   qualityMode,
+  atlasOpen,
+  hasActiveCityFilter,
+  onToggleAtlas,
   onSelectTheater,
   onReliefChange,
   onSunAzimuthChange,
+  onFactionOpacityChange,
   onHexScaleChange,
   onQualityModeChange,
 }: TopBarProps) {
@@ -99,6 +111,7 @@ export const TopBar = memo(function TopBar({
 
   const reliefPct = `${(((reliefMultiplier - 0.5) / 2.0) * 100).toFixed(1)}%`;
   const sunPct = `${((sunAzimuth / 360) * 100).toFixed(1)}%`;
+  const factionOpacityPct = `${(((factionOpacity - 0.15) / 0.85) * 100).toFixed(1)}%`;
 
   return (
     <>
@@ -110,7 +123,7 @@ export const TopBar = memo(function TopBar({
           </div>
           <div className="brand-text">
             <span className="brand-title">山河纪</span>
-            <span className="brand-subtitle">真实地球 3D 战略沙盘</span>
+            <span className="brand-subtitle">1400年 · 3D战略沙盘</span>
           </div>
         </div>
 
@@ -136,8 +149,22 @@ export const TopBar = memo(function TopBar({
 
         <div className="hud-divider-v" aria-hidden="true" />
 
-        {/* Right: DEM LOD Status + Settings Toggle */}
+        {/* Right: City Atlas + DEM LOD Status + Settings Toggle */}
         <div className="topbar-right">
+          <button
+            type="button"
+            className={`atlas-trigger-btn${atlasOpen ? ' active' : ''}`}
+            onClick={onToggleAtlas}
+            title="打开 1400 年全球名城志与城池筛选"
+            aria-expanded={atlasOpen}
+          >
+            <ScrollText size={13} />
+            <span>名城志 (1400)</span>
+            {hasActiveCityFilter && (
+              <span className="atlas-filter-dot" aria-hidden="true" />
+            )}
+          </button>
+
           <div
             className="dem-status-pill mono"
             title={`高程瓦片层级 Z${maxZoom} · 可见瓦片 ${visibleTiles} · 缓存 ${cachedTiles}${
@@ -253,6 +280,38 @@ export const TopBar = memo(function TopBar({
             />
           </div>
 
+          {/* Faction Territory Mask Opacity */}
+          <div className="settings-group">
+            <div className="settings-label-row">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Flag size={13} style={{ color: 'var(--brass)' }} />
+                势力遮罩透明度
+              </span>
+              <span className="settings-value-badge mono">
+                {Math.round(factionOpacity * 100)}%
+                {Math.round(factionOpacity * 100) !== 68 && (
+                  <button
+                    type="button"
+                    className="settings-reset-link"
+                    onClick={() => onFactionOpacityChange(0.68)}
+                  >
+                    重置
+                  </button>
+                )}
+              </span>
+            </div>
+            <input
+              type="range"
+              className="brass-slider"
+              min={0.15}
+              max={1.0}
+              step={0.05}
+              value={factionOpacity}
+              style={{ '--slider-pct': factionOpacityPct } as CSSProperties}
+              onChange={(e) => onFactionOpacityChange(parseFloat(e.target.value))}
+            />
+          </div>
+
           {/* Hex Grid Scale */}
           <div className="settings-group">
             <div className="settings-label-row">
@@ -340,12 +399,12 @@ export const TopBar = memo(function TopBar({
                 <span>切换视图</span>
               </div>
               <div className="cheat-item">
-                <span className="cheat-kbd">H</span>
-                <span>切换六角格</span>
+                <span className="cheat-kbd">C / F / P</span>
+                <span>城池 / 势力 / 路线</span>
               </div>
               <div className="cheat-item">
-                <span className="cheat-kbd">V / R</span>
-                <span>俯仰 / 指北</span>
+                <span className="cheat-kbd">H / V / R</span>
+                <span>六角 / 俯仰 / 指北</span>
               </div>
               <div className="cheat-item">
                 <span className="cheat-kbd">左键点击</span>
